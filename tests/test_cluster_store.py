@@ -127,7 +127,8 @@ def test_report_rejects_stale_groups_including_ungrouped_edges(small, mutation):
     change(small, mutation)
     before = small.read_bytes()
     report = invoke("report", small)
-    assert report.exit_code == 1 and f'realcount cluster --database "{small}"' in report.output
+    assert report.exit_code == 1 and "realcount cluster" in report.output
+    assert "original --database argument" in report.output
     assert small.read_bytes() == before
     assert graph.cluster_store(small)["action"] == "clustered"
 
@@ -213,7 +214,8 @@ def test_invalid_group_reference_date_names_repair_command(small):
     change(small, "MATCH (m:DemoMeta) SET m.reference_time='unknown'")
     before = small.read_bytes()
     report = invoke("report", small)
-    assert report.exit_code == 1 and f'realcount cluster --database "{small}"' in report.output
+    assert report.exit_code == 1 and "realcount cluster" in report.output
+    assert "original --database argument" in report.output
     cluster = invoke("cluster", small)
     assert cluster.exit_code == 1 and "timezone-aware" in cluster.output
     assert small.read_bytes() == before

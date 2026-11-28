@@ -1,6 +1,9 @@
 import json
-from pathlib import Path
+import os
 import re
+import shutil
+import subprocess
+import sysconfig
 
 import pytest
 from typer.testing import CliRunner
@@ -113,6 +116,8 @@ def test_changed_or_deleted_proof_refuses_reads_until_repaired(audit):
         for command in (["score"], ["report"], ["explain","@a"]):
             result = run(audit, *command)
             assert result.exit_code == 1 and "realcount protect" in result.output
+            assert re.findall(r"realcount (\w+)", result.output) == ["protect", "score"]
+            assert "original --database argument" in result.output
         assert before == audit.read_bytes()
         output(audit, "protect")
         output(audit, "score")
@@ -372,16 +377,48 @@ def test_score_refuses_to_discard_external_reference(audit):
 
 
 def test_follow_departure_recovery_commands_target_the_selected_store(audit):
-    bundled = Path(graph.DEFAULT_DATABASE).resolve()
+    bundled = graph.DEFAULT_DATABASE.resolve()
     before = bundled.read_bytes()
+    local_default = audit.parent / graph.DEFAULT_DATABASE
+    local_default.parent.mkdir()
+    shutil.copyfile(bundled, local_default)
+    audit = audit.rename(audit.parent / 'audit $sample`t.rl')
     for command in ("cluster", "protect", "score"):
         output(audit, command)
     change(audit, "MATCH (:Account {id:'a'})-[f:FOLLOWS]->(:Me) DELETE f")
-    stale = run(audit, "report")
-    assert stale.exit_code == 1
-    steps = re.findall(r'realcount (\w+) --database "([^"]+)"', stale.output)
-    assert steps == [(command, str(audit)) for command in ("cluster", "protect", "score")]
-    for command, path in steps:
-        output(Path(path), command)
-    assert output(audit, "report", "--json")["metadata"]["denominator"] == 4
+
+    # Exercise the quoting a user typed, through the platform's command shell.
+    shell = ["powershell", "-NoProfile", "-NonInteractive", "-Command"] if os.name == "nt" else ["sh", "-c"]
+    env = {**os.environ, "PATH": sysconfig.get_path("scripts") + os.pathsep + os.environ["PATH"]}
+
+    def invoke(command):
+        line = f"realcount {command} --database 'audit $sample`t.rl'"
+        if os.name == "nt":
+            line += "\nexit $LASTEXITCODE"
+        return subprocess.run([*shell, line], cwd=audit.parent, env=env, capture_output=True, text=True)
+
+    stale = invoke("report")
+    assert stale.returncode == 1, stale.stderr
+    steps = re.findall(r"realcount (\w+)", stale.stderr)
+    assert steps == ["cluster", "protect", "score"]
+    assert "original --database argument" in stale.stderr
+    assert audit.name not in stale.stderr.split("realcount cluster", 1)[1]
+    for step in steps:
+        repair = invoke(step)
+        assert repair.returncode == 0, repair.stderr
+    report = invoke("report --json")
+    assert report.returncode == 0, report.stderr
+    assert json.loads(report.stdout)["metadata"]["denominator"] == 4
+    assert local_default.read_bytes() == before
     assert bundled.read_bytes() == before
+
+
+@pytest.mark.parametrize("command", [("inspect",), ("score",), ("cluster",), ("protect",),
+                                     ("report",), ("explain", "a")])
+def test_missing_store_points_to_demo_on_the_original_database(tmp_path, command):
+    path = tmp_path / "missing $sample`t.rl"
+    error = run(path, *command)
+    assert error.exit_code == 1
+    assert "realcount demo" in error.output and "original --database argument" in error.output
+    assert path.name not in error.output.split("realcount demo", 1)[1]
+    assert not path.exists()

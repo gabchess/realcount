@@ -12,21 +12,23 @@ Use `explain` to see why a follower received a flag or qualified for protection.
 
 - Mode: single file.
 - Why this mode: the committed demo can be opened locally without a database server or account.
-- What the graph models: `Me` and `Account` nodes, follower edges, shared `Avatar` and `Cohort` features, synthetic `FollowWave` buckets, `Pattern` and `Template` fixtures, creator posts, engagement, an allowlist and two snapshots. Each `FLAGGED` edge links a follower to a `Signal` and records its weight and evidence. A `PROTECTED_BY` edge links a follower to a `Rule`.
+- What the graph models: `Me` and `Account` nodes, follower edges, shared `Avatar` and `Cohort` features, synthetic `FollowWave` buckets, `Pattern` and `Template` fixtures, creator posts, engagement, an allowlist and two snapshots. Each `FLAGGED` edge connects a follower to a `Signal` and records its weight and evidence. Follow `PROTECTED_BY` from the account to find the `Rule` that protects it.
 
 ### Fixture composition
 
-The seed is `20261128`; the reference time is frozen at `2026-11-28T12:00:00Z`.
+The demo uses seed `20261128` and a fixed reference time of `2026-11-28T12:00:00Z`.
 
 | Primary fixture | Accounts | Share |
 | --- | ---: | ---: |
 | Active | 1,460 | 73% |
 | Dormant with an observed last post older than 90 days | 300 | 15% |
 | Low-signal singles | 160 | 8% |
-| Planted look-alike groups, sized 40, 25 and 15 | 80 | 4% |
+| Planted look-alike groups | 80 | 4% |
 | Total | 2,000 | 100% |
 
-The active cohort fills the remainder. Engagement overlaps these cohorts: 60 accounts each engage with four synthetic creator posts. Five of those fans belong to the planted avatar group. The graph also has 20 mutuals and 12 verified fixtures. An allowlist includes 8 accounts.
+The largest planted group contains 40 followers. The other two have 25 and 15 members. Active followers fill the remainder of the fixture.
+
+Engagement overlaps these cohorts. Each of the 60 engaged accounts interacts with four synthetic creator posts. Five of those fans belong to the planted avatar group. The graph also has 20 mutuals and 12 verified fixtures. An allowlist includes 8 accounts.
 
 Twenty low-signal singles have unknown last-post data. Their dates stay null. The generator records the planted groups in fixture properties. Group detection reads feature edges independently of those labels.
 
@@ -34,7 +36,7 @@ Ordinary fixtures have unique avatar and observation-bucket identifiers. Generic
 
 ### Relate capabilities used
 
-The application uses parameterized Cypher, batched writes in a transaction, a uniqueness constraint and read-only queries against a persisted `.rl` store. All application Cypher lives in `realcount/graph.py`. The generator and scorer are pure Python functions; `realcount/report.py` formats verified analysis.
+The application uses parameterized Cypher, batched writes in a transaction, a uniqueness constraint and read-only queries against a persisted `.rl` store. All application Cypher lives in `realcount/graph.py`. The generator and scorer are pure Python functions. Report formatting lives in `realcount/report.py` and uses verified analysis.
 
 ### Scoring rules
 
@@ -54,9 +56,9 @@ The application uses parameterized Cypher, batched writes in a transaction, a un
 
 Phrase matching records the literal bio and matching phrases. A match does not establish promotional intent or a policy violation. Template edges are synthetic fixtures. The structural flag records all computed memberships and contributes zero points to the profile score.
 
-The clock comes from `DemoMeta.reference_time`, which is `2026-11-28T12:00:00Z` in the default demo. There is no wall-clock fallback or date override. Exactly 90 days is outside the dormant rule; exactly 30 days is outside the new-account rule. Timestamps must include a timezone. Missing, malformed, future or pre-creation last-post dates mean unknown activity. An observed zero post count takes precedence over a last-post date, so these two activity signals never double-count.
+The clock comes from `DemoMeta.reference_time`, which is `2026-11-28T12:00:00Z` in the default demo. There is no wall-clock fallback or date override. A post exactly 90 days old falls outside the dormant rule. An account stops qualifying as new at 30 days. Timestamps must include a timezone. Missing, malformed, future or pre-creation last-post dates mean unknown activity. An observed zero post count takes precedence over a last-post date, so these two activity signals never double-count.
 
-Counts must be nonnegative integers. Missing counts, strings, booleans and fractional values do not qualify. With zero followers the ratio is undefined, recorded as `null`; only the separate `following > 2000` and `followers < 50` rule can fire. Missing bios do not count as empty. Avatar status requires an observed boolean.
+Counts must be nonnegative integers. Missing counts, strings, booleans and fractional values do not qualify. With zero followers, the ratio is undefined and recorded as `null`. Only the separate `following > 2000` and `followers < 50` rule can fire in that case. Missing bios do not count as empty. Avatar status requires an observed boolean.
 
 Tier precedence is:
 
@@ -74,7 +76,7 @@ Every flag gives a reason to inspect. No score grants permission to remove an ac
 
 | Rule | Qualifying evidence |
 | --- | --- |
-| Engaged | The follower liked, replied to or reposted a `Post` linked to the owner by `AUTHORED`. The event time must be a timezone-aware ISO datetime string at or before the audit time. If the post or follower has a creation timestamp, it must meet the same format and precede or equal the event time. There is no recency cutoff. |
+| Engaged | The follower's path to the owner must match `(:Account)-[e:ENGAGED]->(:Post)<-[:AUTHORED]-(:Me)` with `e.kind IN ['like', 'reply', 'repost']`. The event time must be a timezone-aware ISO datetime string at or before the audit time. If the post or follower has a creation timestamp, it must meet the same format and precede or equal the event time. There is no recency cutoff. |
 | Mutual | The owner has a reverse `FOLLOWS` edge to the current follower. |
 | Verified | The observed `Account.verified` value is the boolean `true`. |
 | Allowlist | An `Allowlist` node has an `INCLUDES` edge to the follower. |
@@ -111,17 +113,17 @@ The default demo reports 100 Protected by graph evidence (5%), 74 Look-alike gro
 
 The default graph yields 1,185 qualifying pairs. The largest ring has 40 followers. The others have 25 and 15. Together they cover 80 distinct followers (4%), including six protected members. A follower in multiple rings counts once toward coverage.
 
-`report` opens the file read-only and requires a complete saved analysis. It checks current inputs and follower membership, the scoring version and configuration, metadata, account results and every managed flag. A changed input or partial result prompts you to run `score`. Re-scoring clears obsolete managed flags and account fields in one transaction while preserving raw observations and future graph results. A repeat score with unchanged inputs uses a read-only preflight and leaves the file unchanged. A failed transaction rolls back graph changes; Relate can still update file bookkeeping after a writable connection closes.
+`report` opens the file read-only and requires a complete saved analysis. It checks current inputs and follower membership, the scoring version and configuration, metadata, account results and every managed flag. A changed input or partial result prompts you to run `score`. Re-scoring clears obsolete managed flags and account fields in one transaction while preserving raw observations and future graph results. A repeat score with unchanged inputs uses a read-only preflight and leaves the file unchanged. A failed transaction rolls back graph changes. Relate can still update file bookkeeping after a writable connection closes.
 
-A store without group analysis shows groups as uncomputed. The score and both read commands check source paths and managed outputs against `ProtectionMeta` and, when present, `ClusterMeta`.
+A store without group analysis shows groups as uncomputed. Before scoring, `score` checks source paths and managed outputs against `ProtectionMeta` and, when present, `ClusterMeta`. Both `report` and `explain` run the same checks.
 
 Use the full refresh in [Setup and run](#setup-and-run) for an older store or a change in followers. Edits that affect both groups and protection also need the full sequence. Skip `protect` if you changed only shared features. A refresh starts at `protect` when the edits affect only protection evidence. Finish each refresh with `score` on the same database.
 
-Each command commits its own transaction. A failure rolls back that command's writes. Earlier commits still apply. Protection refresh preserves annotations on records it updates. If retiring a record would discard an annotation, an additional label or an external reference, the error identifies the record so you can move the independent data.
+Each command commits its own transaction. A failure rolls back that command's writes and leaves earlier commits in place. Protection refresh preserves annotations on records it updates. It stops if retiring a record would discard an extra property or label. An external reference to that record also blocks retirement. The error identifies the record so you can move the independent data.
 
 ### Tools and AI use
 
-Runtime dependencies are Python, `relate-db==1.4.0` and Typer. Tests use pytest. The optional official Relate CLI can query the committed store.
+The Python application requires `relate-db==1.4.0` and Typer. Tests use pytest. The optional official Relate CLI can query the committed store.
 
 Perplexity Computer supported the initial research. OpenAI Codex assisted with the code and its tests, and drafted this README. The generated accounts are fictional fixtures for development. This prototype makes no claim to identify bots or improve reach. X policy compliance has not been established.
 
@@ -151,7 +153,7 @@ python3 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-`demo` computes groups, records protection and scores current followers. The JSON output gives elapsed seconds and metadata for each analysis. A fresh clone contains the analyzed default store. `inspect` prints follower and fixture counts. The application disables Relate telemetry before opening a database. macOS and Linux execution has not been verified.
+`demo` computes groups before it records protection. It then scores current followers. The JSON output gives elapsed seconds and metadata for each analysis. A fresh clone contains the analyzed default store. `inspect` prints follower and fixture counts. The application disables Relate telemetry before opening a database. macOS and Linux execution has not been verified.
 
 The full refresh starts with `cluster`. Run the commands in order, then inspect the results in text or JSON.
 
@@ -218,8 +220,8 @@ The hook scans staged changes for secrets and refuses commits if gitleaks is una
 
 ## Where the data lives
 
-`data/realcount-demo.rl` is the committed synthetic store. Every node and relationship carries `synthetic: true` and `provenance: realcount.synthetic.v1`. A `DemoMeta` node records the seed, schema version and digest of the logical generator inputs. `AnalysisMeta` records the current scoring inputs and result digests. Each `FLAGGED.evidence` property is a JSON string containing the supporting observations.
+`data/realcount-demo.rl` is the committed synthetic store. Every node and relationship carries `synthetic: true` and `provenance: realcount.synthetic.v1`. The seed and schema version live on the `DemoMeta` node alongside a digest of the logical generator inputs. For the current scoring inputs and result digests, read `AnalysisMeta`. Each `FLAGGED.evidence` property is a JSON string containing the supporting observations.
 
-The same seed reproduces the logical data; database bytes can differ between builds. Synthetic identifiers are labels only. The generator fetches no names, avatars or profile URLs and uses no real account data. `data/live/` is reserved and ignored by Git; live data support is future work.
+The same seed reproduces the logical data. Database bytes can differ between builds. Synthetic identifiers are labels only. The generator uses only synthetic account data, including local names and avatars. It never fetches a profile URL. Git ignores `data/live/`, which is reserved for future live data support.
 
 Licensed under Apache-2.0. See [LICENSE](LICENSE).

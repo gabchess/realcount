@@ -99,6 +99,8 @@ def test_report_without_scores_refuses_and_never_writes(tmp_path):
     result = CliRunner().invoke(app, ["report", "--database", str(path)])
     assert result.exit_code == 1
     assert "realcount score" in result.output
+    assert "original --database argument" in result.output
+    assert "realcount protect" not in result.output and "realcount cluster" not in result.output
     assert file_hash(path) == before
 
 

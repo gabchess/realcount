@@ -19,10 +19,16 @@ from .signals import (MANAGED_BY, SCORING_VERSION, SIGNALS, Observation, ScoredA
 from .values import canonical, digest
 
 DEFAULT_DATABASE = Path("data/realcount-demo.rl")
+REUSE_DATABASE = "Reuse your original --database argument for each command."
 
 
 class DemoStoreError(ValueError):
     """Refused a destination or store that is unsafe for demo generation."""
+
+
+def _require_store(path: Path) -> None:
+    if not path.is_file():
+        raise DemoStoreError(f"Database does not exist: {path}. Run realcount demo. {REUSE_DATABASE}")
 
 
 @dataclass(frozen=True)
@@ -206,8 +212,7 @@ def build_demo(path: Path = DEFAULT_DATABASE, *, seed: int = DEFAULT_SEED,
 
 def inspect_store(path: Path = DEFAULT_DATABASE) -> dict[str, Any]:
     """Read demo counts and provenance without creating or changing a store."""
-    if not path.is_file():
-        raise DemoStoreError(f"Database does not exist: {path}")
+    _require_store(path)
     with _connect(path) as db:
         metadata = _metadata(db)
         summary: dict[str, Any] = {"metadata": metadata}
@@ -239,8 +244,7 @@ def inspect_store(path: Path = DEFAULT_DATABASE) -> dict[str, Any]:
 
 def read_account(path: Path, account_id: str) -> dict[str, Any]:
     """Read one fixture and its outgoing evidence for tests and future displays."""
-    if not path.is_file():
-        raise DemoStoreError(f"Database does not exist: {path}")
+    _require_store(path)
     with _connect(path) as db:
         row = db.execute("MATCH (a:Account {id:$id}) RETURN properties(a) AS account LIMIT 1",
                          {"id": account_id}).single()
@@ -417,8 +421,7 @@ def _persist_analysis(db: Any, accounts: tuple[ScoredAccount, ...], metadata: di
 def score_store(path: Path = DEFAULT_DATABASE) -> dict[str, object]:
     """Score the current followers of an identified all-synthetic demo, atomically."""
     destination = _destination(path)
-    if not destination.is_file():
-        raise DemoStoreError(f'Database does not exist: {path}. Run realcount demo --database "{path}" first.')
+    _require_store(destination)
     try:
         _, metadata = read_analysis(destination)
         return {"action": "unchanged", **metadata}
@@ -434,8 +437,8 @@ def _score_transaction(path: Path) -> dict[str, object]:
         db.autocommit = False
         try:
             demo_metadata = _metadata(db)
-            clusters = _read_clusters(db, path, demo_metadata)
-            _read_protection(db, path, demo_metadata)
+            clusters = _read_clusters(db, demo_metadata)
+            _read_protection(db, demo_metadata)
             accounts = _analysis_inputs(db, demo_metadata, clusters)
             metadata = _analysis_meta(accounts, demo_metadata["reference_time"])
             try:
@@ -456,23 +459,23 @@ def _score_transaction(path: Path) -> dict[str, object]:
 
 def read_analysis(path: Path = DEFAULT_DATABASE) -> tuple[tuple[ScoredAccount, ...], dict[str, object]]:
     """Open read-only, verify freshness and completeness, then expose the persisted analysis."""
-    if not path.is_file():
-        raise DemoStoreError(f'Database does not exist: {path}. Run realcount demo --database "{path}" first.')
+    _require_store(path)
     with _connect(path) as db:
         meta = _metadata(db)
-        clusters = _read_clusters(db, path, meta)
-        _read_protection(db, path, meta)
-        return _read_scores(db, path, meta, clusters)
+        clusters = _read_clusters(db, meta)
+        _read_protection(db, meta)
+        return _read_scores(db, meta, clusters)
 
 
-def _read_scores(db: Any, path: Path, demo_metadata: dict[str, Any], clusters: rings.Analysis | None
+def _read_scores(db: Any, demo_metadata: dict[str, Any], clusters: rings.Analysis | None
                  ) -> tuple[tuple[ScoredAccount, ...], dict[str, object]]:
     accounts = _analysis_inputs(db, demo_metadata, clusters)
     metadata = _analysis_meta(accounts, demo_metadata["reference_time"])
     try:
         _check_analysis(db, accounts, metadata)
     except AnalysisError as exc:
-        raise AnalysisError(f'Analysis missing, incomplete or stale. Run realcount score --database "{path}" first.') from exc
+        raise AnalysisError("Stored scores are incomplete or stale. "
+                            f"Run realcount score. {REUSE_DATABASE}") from exc
     return accounts, metadata
 
 
@@ -606,8 +609,7 @@ def _expected_clusters(db: Any, demo_meta: dict) -> tuple[rings.Analysis, dict[s
 def cluster_store(path: Path = DEFAULT_DATABASE) -> dict[str, object]:
     """Preflight read-only, then recheck and replace the owned analysis in a transaction."""
     destination = _destination(path)
-    if not destination.is_file():
-        raise DemoStoreError(f'Database does not exist: {path}. Run realcount demo --database "{path}" first.')
+    _require_store(destination)
     with _connect(destination) as db:
         demo_meta = _metadata(db)
         _, _, meta = _expected_clusters(db, demo_meta)
@@ -631,29 +633,28 @@ def cluster_store(path: Path = DEFAULT_DATABASE) -> dict[str, object]:
             raise
 
 
-def _read_clusters(db: Any, path: Path, demo_meta: dict) -> rings.Analysis | None:
+def _read_clusters(db: Any, demo_meta: dict) -> rings.Analysis | None:
     if "cluster_owner" not in demo_meta and not _cluster_meta_rows(db) and not any(_stored_clusters(db).values()):
         return None
     try:
         analysis, _, meta = _expected_clusters(db, demo_meta)
     except DemoStoreError as exc:
-        raise PrerequisiteError(f'{exc} Correct the input and run realcount cluster --database "{path}".') from exc
+        raise PrerequisiteError(f"{exc} Correct the input and run realcount cluster. {REUSE_DATABASE}") from exc
     if not _cluster_current(db, demo_meta, meta):
-        raise PrerequisiteError(f'Group analysis is incomplete or stale. Run realcount cluster --database "{path}", '
-                                f'then realcount protect --database "{path}", then realcount score --database "{path}".')
+        raise PrerequisiteError("Group analysis is incomplete or stale. Run realcount cluster first. "
+                                f"Follow it with realcount protect and finish with realcount score. {REUSE_DATABASE}")
     return analysis
 
 
 def read_report_inputs(path: Path = DEFAULT_DATABASE
                        ) -> tuple[tuple[ScoredAccount, ...], dict[str, object], rings.Analysis | None]:
     """Read and verify both analyses against the same synthetic store."""
-    if not path.is_file():
-        raise DemoStoreError(f'Database does not exist: {path}. Run realcount demo --database "{path}" first.')
+    _require_store(path)
     with _connect(_destination(path)) as db:
         demo_meta = _metadata(db)
-        analysis = _read_clusters(db, path, demo_meta)
-        _read_protection(db, path, demo_meta)
-        accounts, scoring = _read_scores(db, path, demo_meta, analysis)
+        analysis = _read_clusters(db, demo_meta)
+        _read_protection(db, demo_meta)
+        accounts, scoring = _read_scores(db, demo_meta, analysis)
         return accounts, scoring, analysis
 
 
@@ -738,10 +739,11 @@ def _protection_current(db: Any, demo_meta: dict, expected: dict) -> bool:
             and _rows_digest(_stored_protection(db)) == expected["result_digest"])
 
 
-def _read_protection(db: Any, path: Path, demo_meta: dict) -> protection.Protection:
+def _read_protection(db: Any, demo_meta: dict) -> protection.Protection:
     view, _, expected = _expected_protection(db, demo_meta)
     if not _protection_current(db, demo_meta, expected):
-        raise PrerequisiteError(f'Protection missing, incomplete or stale. Run realcount protect --database "{path}", then realcount score --database "{path}".')
+        raise PrerequisiteError("Protection results are incomplete or stale. "
+                                f"Run realcount protect, then realcount score. {REUSE_DATABASE}")
     return view
 
 
@@ -785,8 +787,7 @@ def _persist_protection(db: Any, output: dict, meta: dict) -> None:
 
 def protect_store(path: Path = DEFAULT_DATABASE) -> dict:
     destination = _destination(path)
-    if not destination.is_file():
-        raise DemoStoreError(f'Database does not exist: {path}. Run realcount demo --database "{path}" first.')
+    _require_store(destination)
     with _connect(destination) as db:
         demo_meta = _metadata(db)
         _, _, meta = _expected_protection(db, demo_meta)
@@ -813,8 +814,7 @@ def protect_store(path: Path = DEFAULT_DATABASE) -> dict:
 def explain_account(path: Path, identity: str) -> dict:
     from .explain import build_explanation
 
-    if not path.is_file():
-        raise DemoStoreError(f'Database does not exist: {path}. Run realcount demo --database "{path}" first.')
+    _require_store(path)
     with _connect(_destination(path)) as db:
         meta = _metadata(db)
         _check_me(db)
@@ -831,9 +831,9 @@ def explain_account(path: Path, identity: str) -> dict:
             raise DemoStoreError(f"No current follower matches {identity!r}. Use an account id or @username.")
         if len(matches) > 1:
             raise DemoStoreError(f"Ambiguous follower {identity!r}. Use a unique account id.")
-        clusters = _read_clusters(db, path, meta)
-        protections = _read_protection(db, path, meta)
-        accounts, scoring = _read_scores(db, path, meta, clusters)
+        clusters = _read_clusters(db, meta)
+        protections = _read_protection(db, meta)
+        accounts, scoring = _read_scores(db, meta, clusters)
         current = matches[0]
         account = next(a for a in accounts if a.observation.id == current["id"])
         extra_flags = [dict(r) for r in db.execute(
