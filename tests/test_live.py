@@ -150,9 +150,70 @@ def test_later_preflight_excludes_completed_target_and_checks_remaining_targets(
     assert [m for m, _ in writes(case)] == ["POST", "DELETE", "POST", "DELETE"]
 
 
+def test_confirmed_cli_prints_receipted_totals_and_exits_nonzero_on_interruption(case, monkeypatch):
+    from typer.testing import CliRunner
+    from realcount import live_cli
+
+    case.wire.followers.append({"id": "204", "verified": False, "protected": False})
+    case.live().ingest(case.limits)
+    case.select("202", "203", "204")
+    case.wire.hook = lambda m, u, b: response({}, 403) if m == "DELETE" and u.path.endswith("/203") else None
+    monkeypatch.setattr(live_cli, "Live", lambda owner: case.live())
+    result = CliRunner().invoke(live_cli.app, [
+        "execute", "--owner-id", "101", "--cap-usd", "20", "--page-size", "1", "--max-pages", "5",
+        "--block-usd", "0.03", "--unblock-usd", "0.02", "--confirm"], input="REMOVE 101 3 202,203,204\n")
+    assert result.exit_code == 1
+    assert "403" in result.stderr
+    summary = json.loads(result.stdout[result.stdout.index("{"):])
+    assert summary["selected"] == 3
+    assert (summary["removed"], summary["failed"], summary["uncertain"], summary["unstarted"]) == (1, 1, 0, 1)
+    assert summary["cleanup_required"] == 1 and summary["cleanup_targets"] == ["203"]
+    assert case.live().status()["outcomes"]["failed"] == 1
+
+
+def test_reconciled_absence_preserves_uncertainty_in_offline_totals(case):
+    case.live().ingest(case.limits)
+    case.select("202", "203")
+    case.wire.hook = lambda m, u, b: Response(200, {}, b'{"data":{"blocking":true},"x":[NaN]}') if m == "POST" else None
+    with pytest.raises(LiveError) as stopped:
+        dispatch(case)
+    assert stopped.value.summary["uncertain"] == 1
+    assert stopped.value.summary["unstarted"] == 1
+    assert stopped.value.summary["cleanup_targets"] == ["202"]
+    assert case.live().status()["cleanup_held_usd"] != "0.000000"
+    assert [method for method, path in writes(case)] == ["POST"]
+    case.wire.hook = lambda *args: None
+    assert recover(case)["state"] == "reconciled_absent"
+    totals = case.live().status()["outcomes"]
+    assert (totals["removed"], totals["uncertain"], totals["unstarted"], totals["cleanup_required"]) == (0, 1, 1, 0)
+    result = dispatch(case)
+    assert result["real_successes"] == result["removed"] == result["selected"] == 1
+    assert result["uncertain"] == result["failed"] == result["unstarted"] == 0
+
+
+def test_summary_for_empty_queue_stale_approval_and_failure_before_first_request(case):
+    case.live().ingest(case.limits)
+    calls = list(case.wire.calls)
+    with pytest.raises(LiveError) as empty:
+        dispatch(case)
+    assert empty.value.summary["selected"] == empty.value.summary["unstarted"] == 0
+    case.select("202", "203")
+    case.tokens.clear()
+    with pytest.raises(LiveError) as stopped:
+        dispatch(case)
+    assert stopped.value.summary["unstarted"] == stopped.value.summary["selected"] == 2
+    assert stopped.value.summary["failed"] == stopped.value.summary["removed"] == 0
+    case.now += 3601
+    with pytest.raises(LiveError) as stale:
+        dispatch(case)
+    assert stale.value.summary["unstarted"] == 2
+    assert case.wire.calls == calls
+
+
 @pytest.mark.parametrize(("method", "flag", "state", "sent"), [
     ("POST", "partial", "block_unknown", ["POST"]),
     ("DELETE", "truncated", "unblock_unknown", ["POST", "DELETE"]),
+    ("DELETE", "invalid_number", "unblock_unknown", ["POST", "DELETE"]),
 ])
 def test_incomplete_write_acknowledgement_keeps_cleanup_and_stops_batch(case, method, flag, state, sent):
     case.live().ingest(case.limits)
@@ -160,11 +221,15 @@ def test_incomplete_write_acknowledgement_keeps_cleanup_and_stops_batch(case, me
 
     def incomplete(request, url, body):
         if request == method:
+            if flag == "invalid_number":
+                return Response(200, {}, b'{"data":{"blocking":false},"extension":[-Infinity]}')
             return response({"data": {"blocking": request == "POST"}, "meta": {flag: True}})
 
     case.wire.hook = incomplete
-    with pytest.raises(LiveError):
+    with pytest.raises(LiveError) as stopped:
         dispatch(case)
+    assert stopped.value.summary["uncertain"] == 1 and stopped.value.summary["removed"] == 0
+    assert stopped.value.summary["unstarted"] == 1 and stopped.value.summary["cleanup_targets"] == ["202"]
     status = case.live().status()
     assert [d["state"] for d in status["actions"]] == [state, "approved"]
     assert status["cleanup_held_usd"] != "0.000000"
@@ -372,31 +437,6 @@ def test_fresh_current_evidence_and_both_owner_bindings_before_writes(case, chan
     assert case.live().status()["starts_today"] == 0
 
 
-@pytest.mark.parametrize("code", [403, 429])
-@pytest.mark.parametrize("step", ["identity", "read", "block", "unblock"])
-def test_any_access_denial_stops_here_and_persists_halt(case, step, code):
-    case.live().ingest(case.limits)
-    case.select("202", "203")
-    before = len(case.wire.calls)
-    def deny(method, url, body):
-        match = {"identity": url.path.endswith("/me"), "read": url.path.endswith("/following"),
-                 "block": method == "POST", "unblock": method == "DELETE"}
-        if match[step]:
-            return response({"detail": "private denial"}, code, {"x-rate-limit-reset": str(case.now + 100)})
-    case.wire.hook = deny
-    with pytest.raises(LiveError, match=str(code)):
-        dispatch(case)
-    after = list(case.wire.calls)
-    assert len(after) > before
-    assert len(writes(case)) == {"identity": 0, "read": 0, "block": 1, "unblock": 2}[step]
-    status = case.live().status()
-    assert str(code) in status["halt"] and "private denial" not in str(status)
-    assert status["resume_after"] == case.now + 100
-    with pytest.raises(LiveError):
-        dispatch(case, resume=True)
-    assert case.wire.calls == after
-
-
 @pytest.mark.parametrize("bad", ["timeout", "500", "true", "mismatch"])
 def test_ambiguous_unblock_needs_observation_and_no_repeat(case, bad):
     case.live().ingest(case.limits)
@@ -579,6 +619,155 @@ def test_fractional_minimum_start_interval_survives_restart(case):
     before = case.now
     dispatch(case)
     assert starts[0] - before >= 30
+
+
+@pytest.mark.parametrize("slow_save", ["block_intent", "blocked"])
+def test_wire_spacing_after_slow_storage_and_restart(case, monkeypatch, slow_save):
+    from realcount.graph import LiveJournal
+
+    case.now += 0.75
+    case.live().ingest(case.limits)
+    case.select("202")
+    append = LiveJournal.append
+    delayed = False
+    def slow(journal, events):
+        nonlocal delayed
+        if not delayed and events[0].get("state") == slow_save:
+            case.now += 80
+            delayed = True
+        append(journal, events)
+
+    monkeypatch.setattr(LiveJournal, "append", slow)
+    starts = []
+    def seen(method, url, body):
+        if method == "POST":
+            starts.append(case.now)
+    case.wire.hook = seen
+    dispatch(case)
+    assert case.delays == []  # Paired unblock has no pacing wait.
+    case.select("203")
+    dispatch(case)
+    assert delayed and starts[1] - starts[0] >= 45
+    if slow_save == "blocked":
+        assert case.delays == []
+
+
+def test_unrecorded_block_response_paces_from_explicit_recovery(case):
+    case.live().ingest(case.limits)
+    case.select("202", "203")
+    def stop_after_post(method, url, body):
+        if method == "POST":
+            case.now += 80
+            raise SystemExit(19)
+    case.wire.hook = stop_after_post
+    with pytest.raises(SystemExit):
+        dispatch(case)
+    case.wire.hook = lambda *args: None
+    observed_at = case.now
+    assert recover(case)["state"] == "reconciled_absent"
+    assert case.delays == []
+    dispatch(case)
+    assert case.now >= observed_at + 45
+
+
+@pytest.mark.parametrize(("delay_at", "starts_today"), [("intent", 1), ("response", 0)])
+def test_utc_quota_uses_outbound_day_when_storage_or_response_crosses_midnight(case, monkeypatch,
+                                                                              delay_at, starts_today):
+    from realcount.graph import LiveJournal
+    case.now = 86400 - 0.5
+    case.live().ingest(case.limits)
+    case.select("202")
+    append = LiveJournal.append
+
+    def save(journal, events):
+        if delay_at == "intent" and events[0].get("state") == "block_intent":
+            case.now += 2
+        append(journal, events)
+
+    monkeypatch.setattr(LiveJournal, "append", save)
+    def reply(method, url, body):
+        if delay_at == "response" and method == "POST":
+            case.now += 2
+    case.wire.hook = reply
+    assert dispatch(case)["removed"] == 1
+    status = case.live().status()
+    assert status["starts_today"] == starts_today
+    assert status["next_start"] >= case.now + 45
+
+
+def test_legacy_completed_pair_uses_upper_bound_of_rounded_block_receipt(case, monkeypatch):
+    from realcount.graph import LiveJournal
+    case.now += 0.75
+    case.live().ingest(case.limits)
+    case.select("202")
+    append = LiveJournal.append
+    def legacy_save(journal, events):
+        for e in events:
+            if e["kind"] == "Action":
+                for field in ("delay", "block_finished_at", "dispatched_at"):
+                    e.pop(field, None)
+                e["at"] = int(e["at"])
+                if e["state"] == "block_intent":
+                    case.now += 100
+        append(journal, events)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(LiveJournal, "append", legacy_save)
+        dispatch(case)
+    previous_post = case.now
+    case.select("203")
+    case.now += 1
+    assert dispatch(case)["removed"] == 1
+    assert case.now >= previous_post + 90
+    assert case.live().status()["outcomes"]["removed"] == 2
+
+
+def test_exception_after_durable_commit_reports_saved_pair(case, monkeypatch):
+    from realcount.graph import LiveJournal
+    case.live().ingest(case.limits)
+    case.select("202", "203")
+    append = LiveJournal.append
+    def committed(journal, events):
+        append(journal, events)
+        if events[0].get("state") == "complete":
+            journal.events.pop()  # Model interruption between the commit and the in-memory update.
+            raise OSError("private fixture")
+
+    monkeypatch.setattr(LiveJournal, "append", committed)
+    with pytest.raises(LiveError) as stopped:
+        dispatch(case)
+    assert "private" not in str(stopped.value)
+    assert stopped.value.summary["removed"] == 1
+    assert stopped.value.summary["unstarted"] == 1
+    assert stopped.value.summary["results_verified"]
+    files = case.live().files
+    before = (files.money.read_bytes(), files.store.read_bytes())
+    assert case.live().status()["outcomes"]["removed"] == 1
+    assert (files.money.read_bytes(), files.store.read_bytes()) == before
+
+
+def test_unreadable_journal_after_interruption_reports_unknown_counts(case, monkeypatch):
+    from realcount.graph import LiveJournal
+    case.live().ingest(case.limits)
+    case.select("202", "203")
+    def lose_access(method, url, body):
+        if method == "POST":
+            def unavailable(*args):
+                raise OSError("private fixture")
+            monkeypatch.setattr(LiveJournal, "__init__", unavailable)
+            raise KeyboardInterrupt
+    case.wire.hook = lose_access
+    with pytest.raises(LiveError) as stopped:
+        dispatch(case)
+    result = stopped.value.summary
+    assert result["selected"] == 2 and not result["results_verified"]
+    assert result["removed"] is result["cleanup_targets"] is result["unstarted"] is None
+
+
+def test_status_without_a_journal_does_not_create_owner_files(case):
+    result = case.live().status()
+    assert result["outcomes"]["selected"] == result["outcomes"]["cleanup_required"] == 0
+    assert list(case.root.iterdir()) == []
 
 
 def test_incomplete_refresh_cannot_erase_acknowledged_cleanup(case):

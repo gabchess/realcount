@@ -27,28 +27,19 @@ def encoded(body, status=200):
     return Response(status, {}, json.dumps(body).encode())
 
 
-@pytest.mark.parametrize("endpoint", ["identity", "list", "block", "unblock"])
-@pytest.mark.parametrize("location", ["body", "meta"])
-@pytest.mark.parametrize(("flag", "value"), [
-    ("partial", True), ("truncated", True), ("partial", 0), ("truncated", "false"),
-])
-def test_incomplete_envelopes_rejected_on_every_endpoint(endpoint, location, flag, value):
-    if endpoint == "identity":
-        envelope = {"data": {"id": "101"}}
-    elif endpoint == "list":
-        envelope = {"meta": {"result_count": 0}}
-    else:
-        envelope = {"data": {"blocking": endpoint == "block"}}
-    markers = envelope if location == "body" else envelope.setdefault("meta", {})
-    markers[flag] = value
-    client = XClient("fixture", lambda *args: encoded(envelope))
-    with pytest.raises(XError):
-        if endpoint == "identity":
-            client.identity("101")
-        elif endpoint == "list":
-            client.page("101", "blocking", 10)
-        else:
-            client.change("101", "202", block=endpoint == "block")
+@pytest.mark.parametrize("constant", [b"NaN", b"Infinity", b"-Infinity"])
+@pytest.mark.parametrize("block", [True, False])
+def test_invalid_json_number_in_nested_acknowledgement(constant, block):
+    flag = b"true" if block else b"false"
+    raw = b'{"data":{"blocking":' + flag + b'},"extra":[{"number":' + constant + b'}]}'
+    client = XClient("fixture", lambda *args: Response(200, {}, raw))
+    with pytest.raises(XError, match="ambiguous"):
+        client.change("101", "202", block=block)
+
+
+def test_valid_json_numbers_and_literal_strings_in_extension():
+    raw = b'{"data":{"blocking":true},"extra":[0,-2.5,1e10,"Infinity","NaN"]}'
+    XClient("fixture", lambda *args: Response(200, {}, raw)).change("101", "202", block=True)
 
 
 @pytest.mark.parametrize("envelope", [

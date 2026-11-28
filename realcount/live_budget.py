@@ -134,18 +134,20 @@ class OwnerFiles:
 
 class Budget:
     """The same owner lock covers SQLite commits, Relate commits and request dispatch."""
-    def __init__(self, files):
+    def __init__(self, files, *, read_only=False):
         if files.store.exists() and not files.money.exists():
             raise LiveError("The owner reservation ledger is missing.")
-        self.db = sqlite3.connect(files.money)
+        self.db = (sqlite3.connect(files.money.as_uri() + "?mode=ro", uri=True)
+                   if read_only else sqlite3.connect(files.money))
         try:
             with self.db:
-                self.db.execute("CREATE TABLE IF NOT EXISTS ledger (id TEXT, path TEXT, spent INTEGER, "
-                                "halt TEXT, until INTEGER, bound INTEGER)")
-                self.db.execute("CREATE TABLE IF NOT EXISTS hold (decision TEXT PRIMARY KEY, amount INTEGER)")
+                if not read_only:
+                    self.db.execute("CREATE TABLE IF NOT EXISTS ledger (id TEXT, path TEXT, spent INTEGER, "
+                                    "halt TEXT, until INTEGER, bound INTEGER)")
+                    self.db.execute("CREATE TABLE IF NOT EXISTS hold (decision TEXT PRIMARY KEY, amount INTEGER)")
                 rows = self.db.execute("SELECT id,path,bound FROM ledger").fetchall()
                 if not rows:
-                    if files.store.exists():
+                    if files.store.exists() or read_only:
                         raise LiveError("Unidentified owner reservation ledger.")
                     self.db.execute("INSERT INTO ledger VALUES (?,?,0,'',0,0)",
                                     (uuid4().hex, str(files.store)))
@@ -160,6 +162,10 @@ class Budget:
     def status(self):
         spent, halt, until = self.db.execute("SELECT spent,halt,until FROM ledger").fetchone()
         held = self.db.execute("SELECT COALESCE(SUM(amount),0) FROM hold").fetchone()[0]
+        return self.amounts(spent, held, halt, until)
+
+    @staticmethod
+    def amounts(spent=0, held=0, halt="", until=0):
         return {"reserved_usd": dollars(spent + held), "requests_reserved_usd": dollars(spent),
                 "cleanup_held_usd": dollars(held), "halt": halt, "resume_after": until}
 

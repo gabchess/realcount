@@ -6,7 +6,7 @@ from typing import Annotated
 
 import typer
 
-from .live import Live, Limits, estimate
+from .live import ExecutionStopped, Live, Limits, estimate
 from .x_api import LiveError
 
 app = typer.Typer(no_args_is_help=True, help="Review your own X followers. Execution defaults to an offline preview.")
@@ -23,6 +23,8 @@ def output(fn):
         try:
             result = fn(*args, **kwargs)
         except LiveError as exc:
+            if isinstance(exc, ExecutionStopped):
+                typer.echo(json.dumps(exc.summary, indent=2, ensure_ascii=True))
             typer.echo(str(exc), err=True)
             raise typer.Exit(1) from None
         except Exception:
@@ -77,8 +79,12 @@ def execute(owner_id: Owner, confirm: bool = False, cap_usd: str | None = None,
             page_size: int | None = None, max_pages: int | None = None,
             block_usd: str | None = None, unblock_usd: str | None = None, resume: bool = False):
     """Preview locally. Confirmed execution needs explicit spend bounds and exact typed consent."""
-    limits = Limits(cap_usd, page_size, max_pages, block_usd, unblock_usd) if confirm else None
-    return Live(owner_id).execute(limits, confirm=confirm, prompt=typed, resume=resume)
+    service = Live(owner_id)
+    try:
+        limits = Limits(cap_usd, page_size, max_pages, block_usd, unblock_usd) if confirm else None
+    except LiveError as cause:
+        raise ExecutionStopped(cause, service.owner) from None
+    return service.execute(limits, confirm=confirm, prompt=typed, resume=resume)
 
 
 @app.command()

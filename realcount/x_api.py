@@ -71,6 +71,10 @@ def _unique_object(pairs):
     return value
 
 
+def _reject_constant(value):
+    raise ValueError("Invalid JSON number")
+
+
 class XClient:
     def __init__(self, token, transport=None):
         if not isinstance(token, str) or not token or not token.isascii() or not token.isprintable() or " " in token:
@@ -96,7 +100,7 @@ class XClient:
         try:
             if len(reply.body) > 4_194_304:
                 raise ValueError
-            data = json.loads(reply.body, object_pairs_hook=_unique_object)
+            data = json.loads(reply.body, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
             if not isinstance(data, dict) or data.get("errors", []) != []:
                 raise ValueError
             meta = data.get("meta", {})
