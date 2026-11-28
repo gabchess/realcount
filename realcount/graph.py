@@ -1115,8 +1115,8 @@ def _review_connection(path: Path, *, write: bool = False):
                     db.rollback()
                 raise
     except (relate.Error, OSError) as exc:
-        raise DemoStoreError("Could not open or update the review. Close other writers, restore a supported "
-                             f"synthetic store if needed, then run realcount plan. {REUSE_DATABASE}") from exc
+        raise DemoStoreError("Could not open or update the review. Close other writers before running realcount plan. "
+                             f"If the store needs recovery, restore a supported synthetic copy first. {REUSE_DATABASE}") from exc
 
 
 def _review_page(context, accounts, history, limit, offset):
@@ -1143,7 +1143,7 @@ def plan_review(path: Path = DEFAULT_DATABASE, limit: int = 25, offset: int = 0)
 _REVIEW_HISTORY_ERROR = "The saved simulation history is incomplete or inconsistent. Restore a working copy before retrying."
 
 
-def _review_history(db: Any) -> list[dict]:
+def _review_history(db: Any, context: str) -> list[dict]:
     """Read both approved steps through their Decision and exact Account."""
     params = {"owner": REVIEW_OWNER}
     decisions = {}
@@ -1152,7 +1152,7 @@ def _review_history(db: Any) -> list[dict]:
         "MATCH (d:Decision {managed_by:$owner})-[r:APPROVES {managed_by:$owner}]->"
         "(a:Action {managed_by:$owner})-[e:TARGETS {managed_by:$owner}]->(t:Account) "
         "RETURN properties(d) AS decision, properties(a) AS action, elementId(a) AS action_node, "
-        "elementId(t) AS target_node ORDER BY d.at, d.id, a.step", params
+        "elementId(t) AS target_node, t.id AS account_id ORDER BY d.at, d.id, a.step", params
     ):
         d, a = row["decision"], row["action"]
         step = a.get("step")
@@ -1163,6 +1163,9 @@ def _review_history(db: Any) -> list[dict]:
                 or a.get("target_id") != d["target_id"] or row["target_node"] != d["target_node"]
                 or a.get("status") not in ("approved", "superseded", f"simulated_{step}")
                 or not isinstance(a.get("at"), str) or row["action_node"] in actions):
+            raise DemoStoreError(_REVIEW_HISTORY_ERROR)
+        # Historical decisions keep the identifier that the user reviewed before a source rename.
+        if d["context"] == context and d["target_id"] != row["account_id"]:
             raise DemoStoreError(_REVIEW_HISTORY_ERROR)
         entry = decisions.setdefault(d["id"], {"decision_id": d["id"], "id": d["target_id"],
                                      "at": d["at"], "context": d["context"], "steps": {}})
@@ -1186,7 +1189,7 @@ def _review_history(db: Any) -> list[dict]:
 def _review_data(db, path):
     accounts, audit = _review_accounts(db)
     context = _review_context(db, path)
-    history = _review_history(db)
+    history = _review_history(db, context)
     return context, accounts, history, audit
 
 
@@ -1213,7 +1216,7 @@ def _review_window(token: str) -> tuple[int, int]:
 
 def _check_selection(page, ids, token):
     if token != page["review_token"]:
-        raise DemoStoreError("The reviewed store, queue or evidence changed. Run realcount plan and select again.")
+        raise DemoStoreError("This selection no longer matches the current review. Run realcount plan and select again.")
     eligible = {r["id"] for r in page["accounts"] if r["eligible"] and r["status"] == "unselected"}
     if not set(ids) <= eligible:
         raise DemoStoreError("Select only unapproved eligible IDs on the reviewed page. Protected accounts are excluded.")
@@ -1249,25 +1252,30 @@ def approve_review(path: Path, ids: list[str], token: str) -> dict:
         return {"mode": "dry-run", "approved": ids, "real_removals": 0}
 
 
+def _pending_simulations(context, accounts, history):
+    eligible = {row["id"] for row in accounts if row["eligible"]}
+    pending = [entry for entry in history if entry["steps"]["block"]["status"] == "approved"]
+    if any(entry["context"] != context or entry["id"] not in eligible for entry in pending):
+        raise DemoStoreError("Approval evidence changed. Run realcount plan and approve a fresh selection.")
+    return [entry["decision_id"] for entry in pending]
+
+
 def execute_review(path: Path = DEFAULT_DATABASE, *, review_token: str | None = None) -> dict:
     """Simulate both steps for every current approval; never change a follow edge."""
     result = {"mode": "dry-run", "simulated": 0, "real_removals": 0}
-    changed = "The reviewed store, queue or evidence changed. Run realcount plan and review again."
+    changed = "The saved review changed. Run realcount plan and review again."
     with _review_connection(path) as (db, destination):
         reviewed_context, accounts, reviewed_history, _ = _review_data(db, destination)
         if review_token is not None:
             offset, limit = _review_window(review_token)
             if _review_page(reviewed_context, accounts, reviewed_history, limit, offset)["review_token"] != review_token:
                 raise DemoStoreError(changed)
-        if not any(e["steps"]["block"]["status"] == "approved" for e in reviewed_history):
+        if not _pending_simulations(reviewed_context, accounts, reviewed_history):
             return result
     with _review_connection(path, write=True) as (db, destination):
         context, accounts, history, _ = _review_data(db, destination)
         if (context, history) != (reviewed_context, reviewed_history):
             raise DemoStoreError(changed)
-        pending = [e for e in history if e["steps"]["block"]["status"] == "approved"]
-        eligible = {a["id"] for a in accounts if a["eligible"]}
-        if any(e["context"] != context or e["id"] not in eligible for e in pending):
-            raise DemoStoreError("Approval evidence changed. Run realcount plan and approve a fresh selection.")
-        _set_step_statuses(db, [e["decision_id"] for e in pending])
+        pending = _pending_simulations(context, accounts, history)
+        _set_step_statuses(db, pending)
         return {**result, "simulated": len(pending)}

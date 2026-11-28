@@ -2,6 +2,7 @@
 
 import json
 import shutil
+from unittest.mock import patch
 
 import pytest
 import relate
@@ -153,6 +154,61 @@ def test_execute_rejects_queue_change_between_preflight_and_writer(audit, monkey
     assert invoke(audit, "execute").exit_code != 0
     assert [r["status"] for r in history(audit)] == ["approved"] * 4
     assert result(audit, "execute")["simulated"] == 2
+
+
+@pytest.mark.parametrize("fault_on_read", [1, 2], ids=["preflight", "transaction"])
+def test_execute_rejects_entire_queue_with_an_unidentified_endpoint(audit, monkeypatch, fault_on_read):
+    token = result(audit, "plan")["review_token"]
+    result(audit, "approve", "@literal", "b", "--review-token", token)
+    original = history(audit)
+    before = audit.read_bytes()
+    execute = relate.Connection.execute
+    history_reads = 0
+
+    def missing_endpoint_id(db, query, params=None):
+        nonlocal history_reads
+        cursor = execute(db, query, params)
+        if "AS action_node" not in query:
+            return cursor
+        history_reads += 1
+        if history_reads != fault_on_read:
+            return cursor
+        # Model an incomplete driver record for just one step in the second approval.
+        return [{**dict(row), "account_id": None}
+                if row["action"]["target_id"] == "b" and row["action"]["step"] == "unblock"
+                else row for row in cursor]
+
+    monkeypatch.setattr(relate.Connection, "execute", missing_endpoint_id)
+    with patch.object(relate, "connect", wraps=relate.connect) as opens:
+        refused = invoke(audit, "execute")
+    assert refused.exit_code == 1 and "inconsistent" in refused.output
+    assert history(audit) == original
+    assert graph.inspect_store(audit)["followers"] == 4
+    if fault_on_read == 1:
+        assert all(call.kwargs["read_only"] for call in opens.call_args_list)
+        assert audit.read_bytes() == before
+
+
+def test_renamed_account_keeps_its_history_and_requires_fresh_approval(audit):
+    token = result(audit, "plan")["review_token"]
+    result(audit, "approve", "@literal", "--review-token", token)
+    approval, = result(audit, "plan")["history"]
+    change(audit, "MATCH (a:Account {id:'@literal'}) SET a.id='renamed'")
+    for operation in (graph.bios_store, graph.cluster_store, graph.protect_store, graph.score_store):
+        operation(audit)
+    page = result(audit, "plan")
+    assert page["history"] == [approval] and page["stale_pending"] == 1
+    with patch.object(relate, "connect", wraps=relate.connect) as opens:
+        refused = invoke(audit, "execute")
+    assert refused.exit_code == 1 and "realcount plan" in refused.output
+    assert all(call.kwargs["read_only"] for call in opens.call_args_list)
+    assert result(audit, "plan")["history"] == [approval]
+    result(audit, "approve", "renamed", "--review-token", page["review_token"])
+    assert result(audit, "execute")["simulated"] == 1
+    old, fresh = result(audit, "plan")["history"]
+    assert old["id"] == "@literal" and old["decision_id"] == approval["decision_id"]
+    assert {step["status"] for step in old["steps"].values()} == {"superseded"}
+    assert fresh["id"] == "renamed" and fresh["steps"]["block"]["status"] == "simulated_block"
 
 
 def test_unsupported_store_gives_recovery_guidance(audit):

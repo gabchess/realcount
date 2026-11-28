@@ -264,7 +264,7 @@ def _load_review(path):
 def _review(path, page):
     st.header("Review for simulation")
     st.text(f"Local store: {path}")
-    st.caption("Check individual accounts, review their exact IDs, then save your selection. "
+    st.caption("Each checkbox selects one account. Before saving, review the IDs under Selected account IDs. "
                "Approval applies only to this offline simulation.")
     if message := st.session_state.pop("review_message", None):
         st.success(message)
@@ -284,7 +284,8 @@ def _review(path, page):
     picks = []
     for index, row in enumerate(page["accounts"]):
         st.text(f"{row['id']} | {display(row['username'])} | {TIERS[row['tier']]}")
-        st.text(f"Activity: {row['activity']}. Score: {row['score']}. Simulation: {row['status']}.")
+        st.text(f"Activity: {row['activity']} | Profile score: {row['score']}")
+        st.text(f"Simulation: {row['status']}")
         if row["flags"]:
             st.text("Observed signals: " + ", ".join(BY_CODE[f["code"]].label for f in row["flags"]))
         for proof in row["protection"]:
@@ -324,8 +325,8 @@ def _review(path, page):
             st.json(page["history"][-25:], expanded=False)
     with st.expander("Removal options"):
         st.write("For a short list, use Remove this follower on X's website. The account can follow you again.")
-        st.write("Blocking removes both follow directions. Unblocking ends the block and leaves both follows removed. "
-                 "Blocked accounts can still see public posts.")
+        st.write("When you block someone, both follow directions end. Unblocking does not restore either follow. "
+                 "Your public posts remain visible to blocked accounts.")
         st.write("Muting changes what you see and leaves both follow directions intact.")
         st.markdown("[Remove a follower](https://help.x.com/en/using-x/following-faqs) · "
                     "[Block endpoint](https://docs.x.com/x-api/users/block-user) · "
