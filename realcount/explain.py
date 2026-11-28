@@ -96,7 +96,7 @@ def render_explanation(result: dict) -> str:
     lines.append(f"Bio evidence: {result['bio']['status']}.")
     for template in result["bio"]["templates"]:
         lines.append(f"  BIO_TEMPLATE {template['id']}: {template['normalized']}. "
-                     f"Least similar variants share {template['intersection']} of {template['union']} word pairs.")
+                     f"Shared word pairs: {template['intersection']} of {template['union']}.")
     lines.append("Flags:")
     for flag in result["flags"]:
         lines.append(f"  FLAGGED {display(flag['code'])} (weight {display(flag['weight'])}): {canonical(flag['evidence'])}")

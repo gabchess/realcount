@@ -107,7 +107,7 @@ Two current followers qualify as a pair when both link to the same feature node 
 | `CREATED_IN` | `Cohort.week` |
 | `ARRIVED_IN` | `FollowWave.window` |
 | `HANDLE_SHAPE` | `Pattern.regex_id` |
-| `BIO_TEMPLATE` | `Template.id` |
+| `BIO_TEMPLATE` | `Template.id` for links and templates that `bios` computed and `cluster` verified against current follower bios |
 
 Repeated links and multiple values in one row count as one family. A blank or missing identifier contributes no evidence. Each qualifying pair gets one `LOOKS_LIKE` edge, directed from the lower account id to the higher one. Its `shared` JSON lists the observed paths and values.
 
