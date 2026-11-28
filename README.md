@@ -4,7 +4,7 @@ Inspect follower signals and supporting observations for 2,000 synthetic account
 
 ## Use case
 
-`demo` builds a follower graph offline and scores observed profile fields. Creators can use `report` to see what share of followers fall into each tier, with examples and a count of accounts whose activity is unknown.
+`demo` builds a follower graph offline and scores observed profile fields. `report` shows the share of followers in each tier and gives examples. It counts followers with unknown activity.
 
 Use `explain` to see why a follower received a flag or qualified for protection. For a follower in a look-alike group, it also shows the features shared with peers. RealCount cannot remove followers.
 
@@ -76,7 +76,7 @@ Every flag gives a reason to inspect. No score grants permission to remove an ac
 
 | Rule | Qualifying evidence |
 | --- | --- |
-| Engaged | The follower's path to the owner must match `(:Account)-[e:ENGAGED]->(:Post)<-[:AUTHORED]-(:Me)` with `e.kind IN ['like', 'reply', 'repost']`. The event time must be a timezone-aware ISO datetime string at or before the audit time. If the post or follower has a creation timestamp, it must meet the same format and precede or equal the event time. There is no recency cutoff. |
+| Engaged | The follower's path to the owner must match `(:Account)-[e:ENGAGED]->(:Post)<-[:AUTHORED]-(:Me)` with `e.kind IN ['like', 'reply', 'repost']`. The event time must be a timezone-aware ISO datetime string at or before the audit time. Any post or follower creation timestamp must use the same format and fall at or before the event time. There is no recency cutoff. |
 | Mutual | The owner has a reverse `FOLLOWS` edge to the current follower. |
 | Verified | The observed `Account.verified` value is the boolean `true`. |
 | Allowlist | An `Allowlist` node has an `INCLUDES` edge to the follower. |

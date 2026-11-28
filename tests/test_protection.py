@@ -413,12 +413,26 @@ def test_follow_departure_recovery_commands_target_the_selected_store(audit):
     assert bundled.read_bytes() == before
 
 
-@pytest.mark.parametrize("command", [("inspect",), ("score",), ("cluster",), ("protect",),
-                                     ("report",), ("explain", "a")])
-def test_missing_store_points_to_demo_on_the_original_database(tmp_path, command):
-    path = tmp_path / "missing $sample`t.rl"
-    error = run(path, *command)
-    assert error.exit_code == 1
-    assert "realcount demo" in error.output and "original --database argument" in error.output
-    assert path.name not in error.output.split("realcount demo", 1)[1]
-    assert not path.exists()
+def test_missing_store_points_to_demo_on_the_original_database(tmp_path, subtests):
+    cli = os.path.join(sysconfig.get_path("scripts"), "realcount.exe" if os.name == "nt" else "realcount")
+    help_output = subprocess.run(
+        [cli, "--help"], env={**os.environ, "TYPER_USE_RICH": "0"},
+        capture_output=True, text=True, check=True,
+    ).stdout
+    command_section = help_output.partition("\nCommands:\n")[2]
+    commands = re.findall(r"^  ([\w-]+)(?: |$)", command_section, re.MULTILINE)
+    consumers = [command for command in commands if command != "demo"]
+    assert consumers, f"No store consumers found in realcount --help:\n{help_output}"
+
+    for command in consumers:
+        with subtests.test(command=command):
+            path = tmp_path / f"missing {command} $sample`t.rl"
+            identity = ["a"] if command == "explain" else []
+            error = subprocess.run(
+                [cli, command, *identity, "--database", str(path)], capture_output=True, text=True,
+            )
+            assert error.returncode == 1, error.stderr
+            assert f"Database does not exist: {path}." in error.stderr
+            assert "realcount demo" in error.stderr and "original --database argument" in error.stderr
+            assert path.name not in error.stderr.split("realcount demo", 1)[1]
+            assert not path.exists()
