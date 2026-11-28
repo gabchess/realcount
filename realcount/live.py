@@ -149,7 +149,7 @@ class Live:
             return operation()
         except XError as exc:
             if exc.status in (403, 429):
-                until = max(exc.reset, int(self.clock()) + exc.retry_after)
+                until = max(exc.reset, self.clock() + exc.retry_after)
                 budget.hold_access(str(exc), until)
             raise
 
@@ -284,15 +284,17 @@ class Live:
             journal.validate_confirmation()
             budget.check_access(self.clock(), resume)
             successes = 0
-            for decision in pending:
+            for index, decision in enumerate(pending):
                 view = View(journal.events)
                 self.pace(view)
                 view.ready(self.clock())
                 reader, writer = self.owner_clients(budget, limits)
                 pages = [page for k in LISTS for page in self.pages(reader, budget, limits, k)]
-                current = view.target(decision["target"], View.combine(pages))
-                if current != decision["evidence"] or not selectable(current, self.owner):
-                    raise LiveError("Current target evidence changed. Ingest and review again.")
+                facts = View.combine(pages)
+                for remaining in pending[index:]:
+                    current = view.target(remaining["target"], facts)
+                    if current != remaining["evidence"] or not selectable(current, self.owner):
+                        raise LiveError("Current target evidence changed. Ingest and review again.")
                 view.ready(self.clock())
                 if self.clock() < view.next_start:
                     raise LiveError("Pacing clock changed while checking current evidence.")

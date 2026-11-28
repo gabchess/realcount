@@ -97,8 +97,12 @@ class XClient:
             if len(reply.body) > 4_194_304:
                 raise ValueError
             data = json.loads(reply.body, object_pairs_hook=_unique_object)
-            if (not isinstance(data, dict) or ("errors" in data and data["errors"] != [])
-                    or any(data.get(flag, False) is not False for flag in ("partial", "truncated"))):
+            if not isinstance(data, dict) or data.get("errors", []) != []:
+                raise ValueError
+            meta = data.get("meta", {})
+            if not isinstance(meta, dict) or any(
+                part.get(flag, False) is not False for part in (data, meta) for flag in ("partial", "truncated")
+            ):
                 raise ValueError
         except (ValueError, TypeError, RecursionError):
             raise XError("X returned an incomplete or ambiguous response.") from None
@@ -124,7 +128,6 @@ class XClient:
         if (not isinstance(meta, dict) or not isinstance(rows, list)
                 or type(meta.get("result_count")) is not int or meta["result_count"] != len(rows)
                 or len(rows) > size
-                or any(meta.get(flag, False) is not False for flag in ("truncated", "partial"))
                 or any(part.get(key, owner) != owner for part in (meta, body)
                        for key in ("owner_id", "source_user_id"))):
             raise XError("Incomplete X list page.")

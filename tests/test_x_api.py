@@ -27,6 +27,30 @@ def encoded(body, status=200):
     return Response(status, {}, json.dumps(body).encode())
 
 
+@pytest.mark.parametrize("endpoint", ["identity", "list", "block", "unblock"])
+@pytest.mark.parametrize("location", ["body", "meta"])
+@pytest.mark.parametrize(("flag", "value"), [
+    ("partial", True), ("truncated", True), ("partial", 0), ("truncated", "false"),
+])
+def test_incomplete_envelopes_rejected_on_every_endpoint(endpoint, location, flag, value):
+    if endpoint == "identity":
+        envelope = {"data": {"id": "101"}}
+    elif endpoint == "list":
+        envelope = {"meta": {"result_count": 0}}
+    else:
+        envelope = {"data": {"blocking": endpoint == "block"}}
+    markers = envelope if location == "body" else envelope.setdefault("meta", {})
+    markers[flag] = value
+    client = XClient("fixture", lambda *args: encoded(envelope))
+    with pytest.raises(XError):
+        if endpoint == "identity":
+            client.identity("101")
+        elif endpoint == "list":
+            client.page("101", "blocking", 10)
+        else:
+            client.change("101", "202", block=endpoint == "block")
+
+
 @pytest.mark.parametrize("envelope", [
     {"data": [], "meta": {"result_count": True}},
     {"meta": {"result_count": 1}},

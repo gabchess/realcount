@@ -1,4 +1,9 @@
 import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sysconfig
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -112,6 +117,79 @@ def recover(case, target="202"):
 
 def writes(case):
     return [(m, p) for m,p in case.wire.calls if m != "GET"]
+
+
+def test_current_lists_revalidate_every_pending_selection_before_first_write(case):
+    case.live().ingest(case.limits)
+    case.select("202", "203")
+    case.wire.following.append({"id": "203"})
+    with pytest.raises(LiveError, match="evidence changed"):
+        dispatch(case)
+    assert writes(case) == []
+    status = case.live().status()
+    assert status["starts_today"] == 0
+    assert [d["state"] for d in status["actions"]] == ["approved", "approved"]
+
+
+def test_later_preflight_excludes_completed_target_and_checks_remaining_targets(case):
+    case.wire.followers.append({"id": "204", "verified": False, "protected": False})
+    case.live().ingest(case.limits)
+    case.select("202", "203", "204")
+
+    def follow_changes(method, url, body):
+        if method == "DELETE":
+            removed = url.path.split("/")[-1]
+            case.wire.followers = [row for row in case.wire.followers if row["id"] != removed]
+            if removed == "203":
+                case.wire.following.append({"id": "204"})
+
+    case.wire.hook = follow_changes
+    with pytest.raises(LiveError, match="evidence changed"):
+        dispatch(case)
+    assert [d["state"] for d in case.live().status()["actions"]] == ["complete", "complete", "approved"]
+    assert [m for m, _ in writes(case)] == ["POST", "DELETE", "POST", "DELETE"]
+
+
+@pytest.mark.parametrize(("method", "flag", "state", "sent"), [
+    ("POST", "partial", "block_unknown", ["POST"]),
+    ("DELETE", "truncated", "unblock_unknown", ["POST", "DELETE"]),
+])
+def test_incomplete_write_acknowledgement_keeps_cleanup_and_stops_batch(case, method, flag, state, sent):
+    case.live().ingest(case.limits)
+    case.select("202", "203")
+
+    def incomplete(request, url, body):
+        if request == method:
+            return response({"data": {"blocking": request == "POST"}, "meta": {flag: True}})
+
+    case.wire.hook = incomplete
+    with pytest.raises(LiveError):
+        dispatch(case)
+    status = case.live().status()
+    assert [d["state"] for d in status["actions"]] == [state, "approved"]
+    assert status["cleanup_held_usd"] != "0.000000"
+    calls = list(case.wire.calls)
+    with pytest.raises(LiveError, match="recover"):
+        dispatch(case)
+    assert case.wire.calls == calls
+    assert [m for m, _ in writes(case)] == sent
+
+
+def test_fractional_retry_after_survives_restart_without_an_early_request(case):
+    case.now = 100.9
+    case.wire.hook = lambda *args: response({}, 429, {"Retry-After": "1"})
+    with pytest.raises(LiveError, match="429"):
+        case.live().ingest(case.limits)
+    before = list(case.wire.calls)
+    deadline = case.live().status()["resume_after"]
+    case.wire.hook = lambda *args: None
+    for case.now in (101, 101.89):
+        with pytest.raises(LiveError, match="cooldown"):
+            case.live().ingest(case.limits, resume=True)
+        assert case.wire.calls == before
+    assert deadline >= 101.9
+    case.now = deadline
+    assert case.live().ingest(case.limits, resume=True)["counts"]["followers"] == 2
 
 
 def test_acknowledged_block_survives_denied_unblock_and_restarts_before_next_target(case):
@@ -535,16 +613,25 @@ def test_normal_cli_root_follows_os_account_across_cwd_and_shell_home_overrides(
     assert Live("101").files.directory == root
 
 
-def test_live_commands_reject_arbitrary_database_before_opening_it(tmp_path):
-    from typer.testing import CliRunner
-    from realcount.cli import app
+def test_live_commands_reject_arbitrary_database_before_opening_it(tmp_path, subtests):
     from realcount.graph import DEFAULT_DATABASE
     import shutil
+
+    cli = Path(sysconfig.get_path("scripts")) / ("realcount.exe" if os.name == "nt" else "realcount")
+    env = {**os.environ, "TYPER_USE_RICH": "0"}
+    help_output = subprocess.run([cli, "live", "--help"], env=env, capture_output=True,
+                                 text=True, check=True).stdout
+    command_section = help_output.partition("\nCommands:\n")[2]
+    commands = re.findall(r"^  ([\w-]+)(?: |$)", command_section, re.MULTILINE)
+    assert commands, help_output
+
     fixture = tmp_path / "demo.rl"
     shutil.copyfile(DEFAULT_DATABASE, fixture)
     before = fixture.read_bytes()
-    for command in (["live"], ["live", "status", "--owner-id", "101"]):
-        result = CliRunner().invoke(app, [*command, "--database", str(fixture)])
-        assert result.exit_code == 2
-        assert "No such option" in result.output
-    assert fixture.read_bytes() == before
+    for command in [[], *([name] for name in commands)]:
+        with subtests.test(command=["live", *command]):
+            result = subprocess.run([cli, "live", *command, "--database", str(fixture)],
+                                    env=env, capture_output=True, text=True)
+            assert result.returncode == 2, result.stderr
+            assert "No such option: --database" in result.stderr
+            assert fixture.read_bytes() == before
