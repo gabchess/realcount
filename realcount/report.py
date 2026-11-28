@@ -2,6 +2,7 @@
 
 from dataclasses import asdict
 
+from .rings import Analysis
 from .signals import BY_CODE, SIGNALS, ScoredAccount
 
 TIERS = {"protected": "Protected by existing graph evidence", "low_signal": "Low-signal",
@@ -11,7 +12,7 @@ LIMITS = (
     "The transparent heuristic scores have no calibrated confidence or probability interpretation.",
     "Healthy / below threshold means no review-level combination; it does not prove human identity or activity.",
     "Lexicon matches observe phrases, without judging intent or policy violations.",
-    "Rings and protection rules are not yet computed. Existing PROTECTED_BY edges take precedence.",
+    "Protection rules are not yet computed. Existing PROTECTED_BY edges take precedence.",
     "Flags provide reasons to inspect. They do not authorize removal.",
 )
 
@@ -24,7 +25,24 @@ def _example(account: ScoredAccount) -> dict[str, object]:
                         for f in account.flags], "observed": observed}
 
 
-def build_report(accounts: tuple[ScoredAccount, ...], metadata: dict[str, object]) -> dict[str, object]:
+def _group_coverage(analysis: Analysis, accounts: list[ScoredAccount]) -> dict:
+    groups = []
+    covered = set()
+    for ring in analysis.rings:
+        members = set(ring.members)
+        covered.update(members)
+        examples = [{"id": a.observation.id, "username": a.observation.username}
+                    for a in accounts if a.observation.id in members][:3]
+        groups.append({"id": ring.id, "size": len(members), "examples": examples,
+                       "pair_count": ring.pair_count, "strength": ring.strength,
+                       "features": [{**f.evidence(), "pair_count": n} for f, n in ring.support]})
+    return {"group_count": len(groups), "account_count": len(covered),
+            "percent": round(100 * len(covered) / len(accounts), 2) if accounts else 0.0,
+            "pair_count": len(analysis.pairs), "groups": groups}
+
+
+def build_report(accounts: tuple[ScoredAccount, ...], metadata: dict[str, object],
+                 clusters: Analysis | None = None) -> dict[str, object]:
     ordered = sorted(accounts, key=lambda a: (str(a.observation.username or ""), a.observation.id))
     denominator = len(ordered)
 
@@ -40,7 +58,8 @@ def build_report(accounts: tuple[ScoredAccount, ...], metadata: dict[str, object
                                  **group([a for a in ordered if any(f.code == s.code for f in a.flags)])}
                         for s in SIGNALS},
             "unknown_activity": group([a for a in ordered if a.activity == "unknown"]),
-            "limits": list(LIMITS), "rings": "not computed", "protection_rules": "not computed"}
+            "limits": list(LIMITS), "rings": _group_coverage(clusters, ordered) if clusters else "not computed",
+            "protection_rules": "not computed"}
 
 
 def render_text(report: dict) -> str:
@@ -69,5 +88,20 @@ def render_text(report: dict) -> str:
         show(group["label"], group)
     lines.append("")
     show("Unknown activity coverage", report["unknown_activity"])
+    rings = report["rings"]
+    if isinstance(rings, dict):
+        lines.extend(["", f"Look-alike groups: {rings['group_count']}. "
+                      f"{rings['account_count']} distinct followers ({rings['percent']:.2f}%). "
+                      "Group membership overlaps the base tiers."])
+        for ring in rings["groups"]:
+            examples = ", ".join("@" + (a["username"] or a["id"]) for a in ring["examples"])
+            lines.append(f"  {ring['id']}: {ring['size']} members, including {examples}.")
+            lines.append(f"    {ring['pair_count']} pairs, mean shared families per pair {ring['strength']:.2f}.")
+            for feature in ring["features"]:
+                lines.append(f"    {feature['relation']} to {feature['label']}.{feature['key']} "
+                             f"= {feature['value']} ({feature['pair_count']} pairs)")
+        lines.append("FollowWave values identify synthetic observation buckets.")
+    else:
+        lines.extend(["", "Look-alike groups have not been computed."])
     lines.extend(["", *report["limits"]])
     return "\n".join(lines)
