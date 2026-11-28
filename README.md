@@ -6,7 +6,7 @@ Inspect follower signals and supporting observations for 2,000 synthetic account
 
 RealCount is an audience review prototype for creators who want to inspect follower relationships. The offline demo scores observed profile fields and stores the reasons in a queryable graph. Its report shows percentages and examples, including accounts with unknown activity.
 
-The working commands generate fixtures and persist scores. `report` prints the saved results. Group detection and protection rules are future work, along with the UI and MCP configuration. X integration is also planned. RealCount cannot remove followers.
+Run `demo` for a scored graph with look-alike groups. Use `report` to see which observations support a score or connect a group. Protection rules and X integration are future work. RealCount cannot remove followers.
 
 ## How it uses Relate
 
@@ -28,9 +28,9 @@ The seed is `20261128`; the reference time is frozen at `2026-11-28T12:00:00Z`.
 
 The active cohort fills the remainder. Engagement overlaps these cohorts: 60 accounts each engage with four synthetic creator posts. Five of those fans belong to the planted avatar group. The graph also has 20 mutuals and 12 verified fixtures. An allowlist includes 8 accounts.
 
-Twenty low-signal singles have unknown last-post data. Their dates stay null. `fixture_kind`, `planted_group` and other fixture properties record generator ground truth. Scoring ignores those labels, including `engaged` and `suspicious_looking_fan`. This release creates no `Ring` or `PROTECTED_BY` results.
+Twenty low-signal singles have unknown last-post data. Their dates stay null. The generator records the planted groups in fixture properties. Group detection reads feature edges independently of those labels. Protection rules remain uncomputed.
 
-Normal accounts have unique avatar and observation-bucket identifiers. Generic handles and ordinary bios do not create shared `Pattern` or `Template` nodes. This keeps common benign features from connecting every account under a future two-feature rule. Follow waves are synthetic observation buckets; they do not assert real follow timestamps. The previous snapshot contains 1,900 accounts, and the current snapshot contains all 2,000.
+Ordinary fixtures have unique avatar and observation-bucket identifiers. Generic handles and ordinary bios have no shared `Pattern` or `Template` nodes. A `FollowWave` identifies a synthetic observation bucket. The previous snapshot contains 1,900 accounts, and the current snapshot contains all 2,000.
 
 ### Relate capabilities used
 
@@ -66,13 +66,35 @@ Tier precedence is:
 
 Every flag gives a reason to inspect. No score grants permission to remove an account.
 
+### Look-alike groups
+
+Two current followers qualify as a pair when both link to the same feature node in at least two rows of this table.
+
+| Relationship | Observed property |
+| --- | --- |
+| `HAS_AVATAR` | `Avatar.hash` |
+| `CREATED_IN` | `Cohort.week` |
+| `ARRIVED_IN` | `FollowWave.window` |
+| `HANDLE_SHAPE` | `Pattern.regex_id` |
+| `BIO_TEMPLATE` | `Template.id` |
+
+Repeated links and multiple values in one row count as one family. A blank or missing identifier contributes no evidence. Each qualifying pair gets one `LOOKS_LIKE` edge, directed from the lower account id to the higher one. Its `shared` JSON lists the observed paths and values.
+
+The algorithm splits the pair graph into biconnected blocks. Within each block of at least five followers, removing any one follower leaves the others connected. Each such block becomes a `Ring`. A single bridge edge cannot join two rings. A follower may belong to both blocks at their shared vertex. Separate connections can still place two populations in the same block, and a cycle can qualify with no direct link between most members. These groups describe observed similarities. Their structure alone cannot establish automation or a policy violation.
+
+A ring id hashes the sorted member ids with the algorithm version. Strength is the mean number of shared feature families per internal pair. The per-feature counts show how many pairs share each value. A pair outside a ring retains its evidence.
+
 ### Reading the report
 
 The denominator is all distinct current accounts with a `FOLLOWS` edge to `Me`. Historical accounts remain in the graph but do not enter that denominator. Tiers are mutually exclusive. Signal counts overlap and their percentages must not be added.
 
-The default demo reports 300 Dormant accounts (15%), 200 Low-signal accounts (10%) and 1,500 Healthy / below threshold accounts (75%). Unknown activity covers 20 followers (1%) and overlaps the tiers. Each nonempty group shows up to three examples, ordered by username and account id. Empty groups have no examples. Rings and protection rules are explicitly marked as not yet computed.
+The default demo reports 300 Dormant accounts (15%), 200 Low-signal accounts (10%) and 1,500 Healthy / below threshold accounts (75%). Unknown activity covers 20 followers (1%) and overlaps the tiers. Each nonempty group shows up to three examples, ordered by username and account id. Empty groups have no examples.
+
+The default graph yields 1,185 qualifying pairs. The largest ring has 40 followers. The others have 25 and 15. Together they cover 80 distinct followers (4%). A follower in multiple rings counts once toward coverage. Ring membership overlaps the base tiers and leaves their scores unchanged.
 
 `report` opens the file read-only and requires a complete saved analysis. It checks current inputs and follower membership, the scoring version and configuration, metadata, account results and every managed flag. A changed input or partial result prompts you to run `score`. Re-scoring clears obsolete managed flags and account fields in one transaction while preserving raw observations and future graph results. A repeat score with unchanged inputs uses a read-only preflight and leaves the file unchanged. A failed transaction rolls back graph changes; Relate can still update file bookkeeping after a writable connection closes.
+
+An older, scored demo can show groups as uncomputed. Run `realcount cluster` to populate them. On subsequent reads the report checks the current feature neighborhoods against `ClusterMeta` and verifies every stored group and managed edge. Run `cluster` again if group evidence changes. If another record references an obsolete ring, the command refuses to discard that reference.
 
 ### Tools and AI use
 
@@ -106,12 +128,13 @@ python3 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-`demo` generates or reuses the fixtures, then scores them. It prints the destination, logical digest and scoring metadata with elapsed seconds. A fresh clone includes the scored default store. `inspect` prints follower and fixture counts. The application disables Relate telemetry before opening a database. macOS and Linux execution has not been verified.
+`demo` scores and clusters a new or existing fixture graph. The JSON output gives elapsed seconds and metadata for each analysis. A fresh clone contains the analyzed default store. `inspect` prints follower and fixture counts. The application disables Relate telemetry before opening a database. macOS and Linux execution has not been verified.
 
 To refresh scores or read machine-readable results:
 
 ```sh
 realcount score
+realcount cluster
 realcount report
 realcount report --json
 ```
@@ -123,6 +146,7 @@ To generate a new copy or deliberately rebuild the identified demo:
 ```sh
 realcount demo --database data/example.rl
 realcount score --database data/example.rl
+realcount cluster --database data/example.rl
 realcount report --database data/example.rl --json
 realcount demo --rebuild
 python scripts/make_demo.py --database data/another-example.rl
@@ -141,6 +165,12 @@ relate -d data/realcount-demo.rl --read-only --mode envelope "MATCH (a:Account)-
 ```
 
 The query returns `2000`. This store was generated with Relate 1.4.0. Run `relate skill install --agent codex` to install the optional official Codex skill.
+
+To read the stored evidence for every qualifying pair, including pairs outside a ring, run:
+
+```sh
+relate -d data/realcount-demo.rl --read-only --mode jsonl --max-rows 0 "MATCH (a:Account)-[p:LOOKS_LIKE {managed_by:'realcount.clustering'}]->(b:Account) RETURN a.id AS follower, b.id AS peer, p.family_count AS families, p.shared AS paths ORDER BY follower, peer"
+```
 
 ### Contributing
 

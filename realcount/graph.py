@@ -12,6 +12,7 @@ from typing import Any, Iterator
 os.environ["DO_NOT_TRACK"] = "1"
 import relate  # noqa: E402
 
+from . import rings
 from .demo_data import DEFAULT_SEED, SOURCE, SCHEMA_VERSION, DemoData, make_demo
 from .signals import (MANAGED_BY, SCORING_VERSION, SIGNALS, Observation, ScoredAccount,
                       analysis_metadata, as_of_time, canonical, digest, score_account)
@@ -210,7 +211,7 @@ def inspect_store(path: Path = DEFAULT_DATABASE) -> dict[str, Any]:
         metadata = _metadata(db)
         summary: dict[str, Any] = {"metadata": metadata}
         counts = {
-            "followers": "MATCH (:Account)-[:FOLLOWS]->(:Me) RETURN count(*) AS n",
+            "followers": "MATCH (a:Account)-[:FOLLOWS]->(:Me) RETURN count(DISTINCT a) AS n",
             "accounts": "MATCH (:Account) RETURN count(*) AS n",
             "engaged_fans": "MATCH (a:Account)-[:ENGAGED]->(:Post) RETURN count(DISTINCT a) AS n",
             "engagements": "MATCH ()-[:ENGAGED]->() RETURN count(*) AS n",
@@ -253,10 +254,14 @@ class AnalysisError(DemoStoreError):
     """Scoring is missing, stale or incomplete; the report must not publish it."""
 
 
-def _analysis_inputs(db: Any, metadata: dict[str, Any]) -> tuple[ScoredAccount, ...]:
+def _check_me(db: Any) -> None:
     owners = list(db.execute("MATCH (m:Me) RETURN m.id AS id LIMIT 2"))
     if len(owners) != 1 or owners[0]["id"] != "synthetic-me":
-        raise DemoStoreError("Scoring requires exactly one identified synthetic Me node.")
+        raise DemoStoreError("Analysis requires exactly one identified synthetic Me node.")
+
+
+def _analysis_inputs(db: Any, metadata: dict[str, Any]) -> tuple[ScoredAccount, ...]:
+    _check_me(db)
     protections: dict[str, list[str]] = {}
     for row in db.execute("MATCH (a:Account)-[:FOLLOWS]->(:Me) "
                           "WITH DISTINCT a MATCH (a)-[:PROTECTED_BY]->(rule) "
@@ -381,11 +386,189 @@ def read_analysis(path: Path = DEFAULT_DATABASE) -> tuple[tuple[ScoredAccount, .
     if not path.is_file():
         raise DemoStoreError(f"Database does not exist: {path}. Run realcount demo first.")
     with _connect(path) as db:
-        demo_metadata = _metadata(db)
-        accounts = _analysis_inputs(db, demo_metadata)
-        metadata = _analysis_meta(accounts, demo_metadata["reference_time"])
+        return _read_scores(db, path, _metadata(db))
+
+
+def _read_scores(db: Any, path: Path, demo_metadata: dict[str, Any]
+                 ) -> tuple[tuple[ScoredAccount, ...], dict[str, object]]:
+    accounts = _analysis_inputs(db, demo_metadata)
+    metadata = _analysis_meta(accounts, demo_metadata["reference_time"])
+    try:
+        _check_analysis(db, accounts, metadata)
+    except AnalysisError as exc:
+        raise AnalysisError(f'Analysis missing, incomplete or stale. Run realcount score --database "{path}" first.') from exc
+    return accounts, metadata
+
+
+def _cluster_inputs(db: Any) -> rings.Analysis:
+    _check_me(db)
+    ids = [r["id"] for r in db.execute("MATCH (a:Account)-[:FOLLOWS]->(:Me) WITH DISTINCT a "
+                                      "RETURN a.id AS id")]
+    if any(not isinstance(i, str) or not i.strip() for i in ids) or len(ids) != len(set(ids)):
+        raise DemoStoreError("Current followers must have unique nonblank string ids.")
+    neighbors = []
+    # Each group of followers comes from one physical target node. Only schema constants enter Cypher.
+    for relation, (label, key) in rings.FAMILIES.items():
+        query = (f"MATCH (:Me)<-[:FOLLOWS]-(a:Account)-[:{relation}]->(n:{label}) "
+                 f"WITH n, collect(DISTINCT a.id) AS members RETURN n.{key} AS value, members")
+        for row in db.execute(query):
+            value = row["value"]
+            if isinstance(value, str) and value.strip():
+                neighbors.append(rings.Neighborhood(rings.Feature(relation, value), tuple(row["members"])))
+    return rings.analyze(ids, neighbors)
+
+
+CLUSTER_TAG = {"managed_by": rings.OWNER, "analysis_version": rings.VERSION,
+               "synthetic": True, "provenance": SOURCE}
+
+
+def _cluster_rows(analysis: rings.Analysis) -> dict[str, list[dict]]:
+    return {
+        "pairs": [{"left": p.left, "right": p.right, "properties": {
+            **CLUSTER_TAG, "family_count": p.family_count,
+            "shared": canonical([f.evidence() for f in p.shared])}} for p in analysis.pairs],
+        "groups": [{**CLUSTER_TAG, "id": r.id, "size": len(r.members), "pair_count": r.pair_count,
+                    "strength": r.strength,
+                    "support": canonical([{**f.evidence(), "pair_count": n} for f, n in r.support])}
+                   for r in analysis.rings],
+        "memberships": [{"member": member, "ring": r.id, "properties": CLUSTER_TAG}
+                        for r in analysis.rings for member in r.members],
+    }
+
+
+def _cluster_digest(rows: dict[str, list[dict]]) -> str:
+    return digest({key: sorted(map(canonical, values)) for key, values in rows.items()})
+
+
+def _cluster_metadata(analysis: rings.Analysis, as_of: object, result_digest: str) -> dict:
+    try:
+        as_of_time(as_of)
+    except ValueError as exc:
+        raise DemoStoreError(str(exc)) from exc
+    return {**CLUSTER_TAG, "version": rings.VERSION, "as_of": as_of,
+            "min_families": rings.MIN_FAMILIES, "min_group_size": rings.MIN_GROUP_SIZE,
+            "families": canonical(rings.FAMILIES), "input_digest": analysis.input_digest,
+            "result_digest": result_digest, "denominator": analysis.denominator,
+            "group_count": len(analysis.rings), "pair_count": len(analysis.pairs)}
+
+
+def _stored_clusters(db: Any) -> dict[str, list[dict]]:
+    # Returning null for a bad endpoint keeps the row visible to the completeness check.
+    current_a = "a:Account AND EXISTS { MATCH (a)-[:FOLLOWS]->(:Me) }"
+    current_b = "b:Account AND EXISTS { MATCH (b)-[:FOLLOWS]->(:Me) }"
+    queries = {
+        "pairs": "MATCH (a)-[r:LOOKS_LIKE {managed_by:$owner}]->(b) "
+                 f"RETURN CASE WHEN {current_a} THEN a.id END AS left, "
+                 f"CASE WHEN {current_b} THEN b.id END AS right, properties(r) AS properties",
+        "groups": "MATCH (r:Ring {managed_by:$owner}) RETURN properties(r) AS properties",
+        "memberships": "MATCH (a)-[m:MEMBER_OF {managed_by:$owner}]->(r) "
+                       f"RETURN CASE WHEN {current_a} THEN a.id END AS member, "
+                       "CASE WHEN r:Ring AND r.managed_by=$owner THEN r.id END AS ring, "
+                       "properties(m) AS properties",
+    }
+    stored = {key: [dict(row) for row in db.execute(query, {"owner": rings.OWNER})]
+              for key, query in queries.items()}
+    stored["groups"] = [row["properties"] for row in stored["groups"]]
+    return stored
+
+
+def _cluster_meta_rows(db: Any) -> list[dict]:
+    return [dict(r["meta"]) for r in db.execute(
+        "MATCH (m:ClusterMeta {managed_by:$owner}) RETURN properties(m) AS meta", {"owner": rings.OWNER})]
+
+
+def _cluster_current(db: Any, demo_meta: dict, expected: dict) -> bool:
+    return (demo_meta.get("cluster_owner") == rings.OWNER
+            and canonical(_cluster_meta_rows(db)) == canonical([expected])
+            and _cluster_digest(_stored_clusters(db)) == expected["result_digest"])
+
+
+def _persist_clusters(db: Any, output: dict[str, list[dict]], meta: dict) -> None:
+    params = {"owner": rings.OWNER, "ids": [r["id"] for r in output["groups"]]}
+    if db.execute("MATCH (r:Ring) WHERE r.id IN $ids AND coalesce(r.managed_by,'') <> $owner "
+                  "RETURN count(r) AS n", params).single()["n"]:
+        raise DemoStoreError("A computed Ring id belongs to another owner.")
+    keep = set(params["ids"])
+    obsolete = []
+    for row in db.execute("MATCH (r:Ring {managed_by:$owner}) RETURN r.id AS id, elementId(r) AS physical "
+                          "ORDER BY physical", params):
+        if row["id"] in keep:
+            keep.remove(row["id"])
+        else:
+            obsolete.append(row["physical"])
+    meta_ids = [row["id"] for row in db.execute(
+        "MATCH (m:ClusterMeta {managed_by:$owner}) RETURN elementId(m) AS id ORDER BY id", params)]
+    obsolete.extend(meta_ids[1:])
+    params["obsolete"] = obsolete
+    if db.execute("MATCH (n)-[ref]-() WHERE elementId(n) IN $obsolete "
+                  "AND (coalesce(ref.managed_by,'') <> $owner OR NOT type(ref) IN ['LOOKS_LIKE','MEMBER_OF']) "
+                  "RETURN count(ref) AS n", params).single()["n"]:
+        raise DemoStoreError("An obsolete group record has an external reference. Its links were preserved.")
+    db.execute("MATCH ()-[r:LOOKS_LIKE|MEMBER_OF]->() WHERE r.managed_by=$owner DELETE r", params)
+    db.execute("MATCH (n) WHERE elementId(n) IN $obsolete DELETE n", params)
+    db.execute("UNWIND $rows AS row MERGE (r:Ring {id:row.id,managed_by:$owner}) SET r=row",
+               {**params, "rows": output["groups"]})
+    db.execute("UNWIND $rows AS row MATCH (a:Account {id:row.left}), (b:Account {id:row.right}) "
+               "WHERE EXISTS { MATCH (a)-[:FOLLOWS]->(:Me) } AND EXISTS { MATCH (b)-[:FOLLOWS]->(:Me) } "
+               "CREATE (a)-[r:LOOKS_LIKE]->(b) SET r=row.properties", {"rows": output["pairs"]})
+    db.execute("UNWIND $rows AS row MATCH (a:Account {id:row.member}), (r:Ring {id:row.ring,managed_by:$owner}) "
+               "WHERE EXISTS { MATCH (a)-[:FOLLOWS]->(:Me) } CREATE (a)-[m:MEMBER_OF]->(r) "
+               "SET m=row.properties", {**params, "rows": output["memberships"]})
+    db.execute("MERGE (m:ClusterMeta {managed_by:$owner}) SET m=$meta", {**params, "meta": meta})
+    db.execute("MATCH (d:DemoMeta) SET d.cluster_owner=$owner", params)
+
+
+def _expected_clusters(db: Any, demo_meta: dict) -> tuple[rings.Analysis, dict[str, list[dict]], dict]:
+    if demo_meta.get("cluster_owner", rings.OWNER) != rings.OWNER:
+        raise DemoStoreError("The cluster marker belongs to another owner.")
+    analysis = _cluster_inputs(db)
+    output = _cluster_rows(analysis)
+    meta = _cluster_metadata(analysis, demo_meta.get("reference_time"), _cluster_digest(output))
+    return analysis, output, meta
+
+
+def cluster_store(path: Path = DEFAULT_DATABASE) -> dict[str, object]:
+    """Preflight read-only, then recheck and replace the owned analysis in a transaction."""
+    destination = _destination(path)
+    if not destination.is_file():
+        raise DemoStoreError(f"Database does not exist: {path}. Run realcount demo first.")
+    with _connect(destination) as db:
+        demo_meta = _metadata(db)
+        _, _, meta = _expected_clusters(db, demo_meta)
+        if _cluster_current(db, demo_meta, meta):
+            return {"action": "unchanged", **meta}
+    with _connect(destination, read_only=False) as db:
+        db.autocommit = False
         try:
-            _check_analysis(db, accounts, metadata)
-        except AnalysisError as exc:
-            raise AnalysisError(f'Analysis missing, incomplete or stale. Run realcount score --database "{path}" first.') from exc
-        return accounts, metadata
+            demo_meta = _metadata(db)
+            _, output, meta = _expected_clusters(db, demo_meta)
+            if _cluster_current(db, demo_meta, meta):
+                db.rollback()
+                return {"action": "unchanged", **meta}
+            _persist_clusters(db, output, meta)
+            if not _cluster_current(db, _metadata(db), meta):
+                raise AnalysisError("Stored group analysis failed verification.")
+            db.commit()
+            return {"action": "clustered", **meta}
+        except Exception:
+            db.rollback()
+            raise
+
+
+def read_report_inputs(path: Path = DEFAULT_DATABASE
+                       ) -> tuple[tuple[ScoredAccount, ...], dict[str, object], rings.Analysis | None]:
+    """Read and verify both analyses against the same synthetic store."""
+    if not path.is_file():
+        raise DemoStoreError(f"Database does not exist: {path}. Run realcount demo first.")
+    with _connect(_destination(path)) as db:
+        demo_meta = _metadata(db)
+        analysis = None
+        if "cluster_owner" in demo_meta or _cluster_meta_rows(db) or any(_stored_clusters(db).values()):
+            try:
+                analysis, _, meta = _expected_clusters(db, demo_meta)
+            except DemoStoreError as exc:
+                raise AnalysisError(f'{exc} Correct the input and run realcount cluster --database "{path}".') from exc
+            if not _cluster_current(db, demo_meta, meta):
+                raise AnalysisError(f'Group analysis is incomplete or stale. Run realcount cluster --database "{path}".')
+        accounts, scoring = _read_scores(db, path, demo_meta)
+        return accounts, scoring, analysis
