@@ -8,6 +8,8 @@ Inspect follower signals and supporting observations for 2,000 synthetic account
 
 Use `explain` to see why a follower received a flag or qualified for protection. For a follower in a look-alike group, it also shows the features shared with peers. RealCount cannot remove followers.
 
+`ui` opens a local dashboard with tier percentages and group members. Each account has an evidence view with protection receipts.
+
 ## How it uses Relate
 
 - Mode: single file.
@@ -133,7 +135,7 @@ Each command commits its own transaction. A failure rolls back that command's wr
 
 ### Tools and AI use
 
-The Python application requires `relate-db==1.4.0` and Typer. Tests use pytest. The optional official Relate CLI can query the committed store.
+The Python application requires `relate-db==1.4.0` and Typer. Tests use pytest. For the optional dashboard, install `streamlit==1.67.0`. The optional official Relate CLI can query the committed store.
 
 Perplexity Computer supported the initial research. OpenAI Codex assisted with the code and its tests, and drafted this README. The generated accounts are fictional fixtures for development. This prototype makes no claim to identify bots or improve reach. X policy compliance has not been established.
 
@@ -145,7 +147,7 @@ Windows PowerShell:
 
 ```powershell
 py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m pip install -e ".[dev,ui]"
 .\.venv\Scripts\realcount.exe demo
 .\.venv\Scripts\realcount.exe report
 .\.venv\Scripts\realcount.exe inspect
@@ -156,7 +158,7 @@ macOS or Linux:
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install -e '.[dev]'
+.venv/bin/python -m pip install -e '.[dev,ui]'
 .venv/bin/realcount demo
 .venv/bin/realcount report
 .venv/bin/realcount inspect
@@ -164,6 +166,34 @@ python3 -m venv .venv
 ```
 
 `demo` computes bio templates before finding groups. It then records protection and scores current followers. The JSON output gives elapsed seconds and metadata for each analysis. A fresh clone contains the analyzed default store. `inspect` prints follower and fixture counts. The application disables Relate telemetry before opening a database. macOS and Linux execution has not been verified.
+
+### Local dashboard
+
+After installing the extras above, launch from Windows PowerShell:
+
+```powershell
+.\.venv\Scripts\realcount.exe ui
+```
+
+Open [the local dashboard](http://127.0.0.1:8501). The terminal stays occupied while the server runs. Press Ctrl+C there to stop it.
+
+Choose a database and a different port with:
+
+```powershell
+.\.venv\Scripts\realcount.exe ui --database data/realcount-demo.rl --port 8502
+```
+
+That command serves [port 8502](http://127.0.0.1:8502). Ports must be between 1024 and 65535. Quote paths containing spaces using your shell's literal-string syntax.
+
+The server binds to `127.0.0.1` with Streamlit telemetry disabled. Its controls read the selected store without changing it. Validation runs before startup and whenever you change views or selections. Use Reload store to reread and validate the file. Opening already loaded details uses the displayed snapshot without requesting fresh data.
+
+Overview separates exclusive tiers from overlapping coverage. In Groups, choose any member and open its account evidence. Back to group preserves that selection. The Account view also offers every current follower by exact ID, including duplicate usernames.
+
+The graph displays one qualifying pair and its shared features. A relationship table contains the same evidence. Synthetic provenance and the audit reference timestamp stay visible above each view.
+
+Validation failures hide the audit results. Close database readers before running the recovery commands shown by the error. Reuse the original `--database` argument, then press Reload store. Reload never generates a store or refreshes its analyses. Restore a supported synthetic file if the selected file is unreadable or unsupported.
+
+Install `.[ui]` for the dashboard alone, or `.[dev,ui]` for the complete test suite. The core CLI works without Streamlit.
 
 Run the refresh commands in order, then inspect the results in text or JSON.
 
