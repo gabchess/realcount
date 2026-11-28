@@ -8,8 +8,8 @@ from typing import Annotated
 import typer
 
 from .demo_data import DEFAULT_SEED
-from .graph import (DEFAULT_DATABASE, DemoStoreError, build_demo, cluster_store, inspect_store,
-                    protect_store, explain_account, read_report_inputs, score_store)
+from .graph import (DEFAULT_DATABASE, DemoStoreError, bios_store, build_demo, cluster_store, inspect_store,
+                    protect_store, explain_account, read_report_inputs, score_store, search_bios, SEARCH_LIMIT)
 from .explain import render_explanation
 from .report import build_report, render_text
 from .values import json_value
@@ -27,6 +27,7 @@ def demo(
     started = perf_counter()
     try:
         result = build_demo(database, seed=seed, rebuild=rebuild)
+        bio_analysis = bios_store(database)
         clusters = cluster_store(database)
         protection = protect_store(database)
         analysis = score_store(database)
@@ -36,7 +37,7 @@ def demo(
     typer.echo(json.dumps({"action": result.action, "database": str(result.path),
                           "followers": result.followers, "seed": result.seed,
                           "logical_digest": result.digest,
-                          "analysis": analysis, "clusters": clusters, "protection": protection,
+                          "analysis": analysis, "clusters": clusters, "protection": protection, "bios": bio_analysis,
                           "elapsed_seconds": round(perf_counter() - started, 3)}, indent=2))
 
 
@@ -61,6 +62,39 @@ def score(
     try:
         result = score_store(database)
         typer.echo(json.dumps({**result, "elapsed_seconds": round(perf_counter() - started, 3)}, indent=2))
+    except (DemoStoreError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
+@app.command()
+def bios(
+    database: Annotated[Path, typer.Option("--database", "-d")] = DEFAULT_DATABASE,
+) -> None:
+    """Compare current follower bios and refresh their evidence."""
+    try:
+        typer.echo(json.dumps(bios_store(database), indent=2))
+    except (DemoStoreError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
+@app.command("search-bios")
+def search_bios_command(
+    query: Annotated[str, typer.Argument(help="Full-text query against observed follower bios.")],
+    database: Annotated[Path, typer.Option("--database", "-d")] = DEFAULT_DATABASE,
+    limit: Annotated[int, typer.Option(min=1, max=SEARCH_LIMIT)] = 10,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Find current followers whose bios match a full-text query."""
+    try:
+        result = search_bios(database, query, limit)
+        if json_output:
+            typer.echo(json.dumps(json_value(result), indent=2))
+        else:
+            typer.echo(f"{len(result['results'])} matching follower(s) shown.")
+            for row in result["results"]:
+                typer.echo(f"{row['id']} ({row['score']:.3f}): {row['bio']}")
     except (DemoStoreError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc

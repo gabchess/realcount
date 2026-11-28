@@ -12,7 +12,7 @@ Use `explain` to see why a follower received a flag or qualified for protection.
 
 - Mode: single file.
 - Why this mode: the committed demo can be opened locally without a database server or account.
-- What the graph models: `Me` and `Account` nodes, follower edges, shared `Avatar` and `Cohort` features, synthetic `FollowWave` buckets, `Pattern` and `Template` fixtures, creator posts, engagement, an allowlist and two snapshots. Each `FLAGGED` edge connects a follower to a `Signal` and records its weight and evidence. Follow `PROTECTED_BY` from the account to find the `Rule` that protects it.
+- What the graph models: follower edges connect each current `Account` to `Me`. Followers can share an `Avatar`, `Cohort`, `FollowWave`, `Pattern` or computed bio `Template`. The two snapshots show which accounts the owner saw. Other paths record engagement with creator posts and allowlist entries. Each `FLAGGED` edge connects a follower to a `Signal` and records its weight and evidence. Follow `PROTECTED_BY` from the account to find the `Rule` that protects it.
 
 ### Fixture composition
 
@@ -54,7 +54,7 @@ The application uses parameterized Cypher, batched writes in a transaction, a un
 | `brand_new` | Account younger than 30 days | Account age is at least zero and strictly less than 30 days | Creation date |
 | `ring_member` | Part of a look-alike group | Membership in a computed group of at least five followers | Structure (zero points) |
 
-Phrase matching records the literal bio and matching phrases. A match does not establish promotional intent or a policy violation. Template edges are synthetic fixtures. The structural flag records all computed memberships and contributes zero points to the profile score.
+Phrase matching records the literal bio and matching phrases. A match does not establish promotional intent or a policy violation. The structural flag records all computed group memberships and contributes zero points to the profile score.
 
 The clock comes from `DemoMeta.reference_time`, which is `2026-11-28T12:00:00Z` in the default demo. There is no wall-clock fallback or date override. A post exactly 90 days old falls outside the dormant rule. An account stops qualifying as new at 30 days. Timestamps must include a timezone. Missing, malformed, future or pre-creation last-post dates mean unknown activity. An observed zero post count takes precedence over a last-post date, so these two activity signals never double-count.
 
@@ -87,6 +87,16 @@ The `Account.protected` property describes a private profile. Fixture labels do 
 
 In the default demo, `synthetic-0461` has four profile flags and belongs to a 40-member group. Four interactions with the owner's posts put this follower in the Protected by graph evidence tier. An explanation lists every qualifying peer's shared features and reports missing or invalid observations. A missing path means the graph contains no qualifying observation for that rule.
 
+### Bio evidence and search
+
+`bios` compares the observed text of current followers. Unicode normalization uses NFKC before case folding. Numbers remain in the text. Bios need five words to qualify. Coverage counts empty, missing, invalid and short bios separately.
+
+MinHash selects candidate texts by sampling adjacent word pairs. It can miss near matches. RealCount checks candidates with exact Jaccard similarity. Two variants qualify when they share at least 80% of their combined distinct word pairs.
+
+A `Template` holds one repeated text or two qualifying variants. Follow a `BIO_TEMPLATE` edge to read that follower's normalized text. The template stores the shared and combined word-pair counts. A follower can match two templates whose other variants differ. Shared wording alone gives no evidence of identity or intent.
+
+`search-bios` queries the local full-text index on `Account.bio`. Results show the original text of current followers, ranked by relevance. Account id breaks ties. The default limit is 10 and the maximum is 100. A search hit contributes no points to a profile score.
+
 ### Look-alike groups
 
 Two current followers qualify as a pair when both link to the same feature node in at least two rows of this table.
@@ -115,11 +125,11 @@ The default graph yields 1,185 qualifying pairs. The largest ring has 40 followe
 
 `report` opens the file read-only and requires a complete saved analysis. It checks current inputs and follower membership, the scoring version and configuration, metadata, account results and every managed flag. A changed input or partial result prompts you to run `score`. Re-scoring clears obsolete managed flags and account fields in one transaction while preserving raw observations and future graph results. A repeat score with unchanged inputs uses a read-only preflight and leaves the file unchanged. A failed transaction rolls back graph changes. Relate can still update file bookkeeping after a writable connection closes.
 
-A store without group analysis shows groups as uncomputed. Before scoring, `score` checks source paths and managed outputs against `ProtectionMeta` and, when present, `ClusterMeta`. Both `report` and `explain` run the same checks.
+A store without group analysis shows groups as uncomputed. Before scoring, `score` checks source paths and managed protection records. It also verifies saved bio evidence and group results when present. Both `report` and `explain` run the same checks.
 
-Use the full refresh in [Setup and run](#setup-and-run) for an older store or a change in followers. Edits that affect both groups and protection also need the full sequence. Skip `protect` if you changed only shared features. A refresh starts at `protect` when the edits affect only protection evidence. Finish each refresh with `score` on the same database.
+Run the full refresh after a bio edit or a follower change. Older stores also need the full refresh. Reuse your original `--database` argument for every command. For a protection-only change, run `protect` followed by `score`.
 
-Each command commits its own transaction. A failure rolls back that command's writes and leaves earlier commits in place. Protection refresh preserves annotations on records it updates. It stops if retiring a record would discard an extra property or label. An external reference to that record also blocks retirement. The error identifies the record so you can move the independent data.
+Each command commits its own transaction. A failure rolls back that command's writes and leaves earlier commits in place. Bio and protection refreshes preserve annotations on retained records. They stop if retiring a record would discard an extra property or label. An external reference to that record also blocks retirement. The error identifies the record so you can move the independent data.
 
 ### Tools and AI use
 
@@ -153,11 +163,12 @@ python3 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-`demo` computes groups before it records protection. It then scores current followers. The JSON output gives elapsed seconds and metadata for each analysis. A fresh clone contains the analyzed default store. `inspect` prints follower and fixture counts. The application disables Relate telemetry before opening a database. macOS and Linux execution has not been verified.
+`demo` computes bio templates before finding groups. It then records protection and scores current followers. The JSON output gives elapsed seconds and metadata for each analysis. A fresh clone contains the analyzed default store. `inspect` prints follower and fixture counts. The application disables Relate telemetry before opening a database. macOS and Linux execution has not been verified.
 
-The full refresh starts with `cluster`. Run the commands in order, then inspect the results in text or JSON.
+Run the refresh commands in order, then inspect the results in text or JSON.
 
 ```sh
+realcount bios
 realcount cluster
 realcount protect
 realcount score
@@ -165,6 +176,7 @@ realcount report
 realcount report --json
 realcount explain synthetic-0461
 realcount explain "@synthetic00000461" --json
+realcount search-bios "giveaway" --limit 5 --json
 ```
 
 JSON includes the reference time, scoring version, threshold, denominator, percentages and example observations. `report` never writes scores. It exits with an error when scoring is missing or stale.
@@ -173,11 +185,13 @@ To generate a new copy or deliberately rebuild the identified demo:
 
 ```sh
 realcount demo --database data/example.rl
+realcount bios --database data/example.rl
 realcount cluster --database data/example.rl
 realcount protect --database data/example.rl
 realcount score --database data/example.rl
 realcount report --database data/example.rl --json
 realcount explain synthetic-0301 --database data/example.rl --json
+realcount search-bios "giveaway" --database data/example.rl --limit 5 --json
 realcount demo --rebuild
 python scripts/make_demo.py --database data/another-example.rl
 ```

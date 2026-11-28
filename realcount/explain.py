@@ -37,7 +37,7 @@ def _missing(observed: dict, as_of, codes: set) -> list[dict]:
 
 
 def build_explanation(account: ScoredAccount, current: dict, scoring: dict, clusters: rings.Analysis | None,
-                      view: protection.Protection, extra_flags: list[dict]) -> dict:
+                      view: protection.Protection, extra_flags: list[dict], *, bio: dict | None = None) -> dict:
     observed = {**vars(account.observation), **current}
     del observed["protection"], observed["memberships"]
     identity = account.observation.id
@@ -59,6 +59,7 @@ def build_explanation(account: ScoredAccount, current: dict, scoring: dict, clus
     missing = _missing(observed, as_of_time(scoring["as_of"]), set(view.reasons.get(identity, {})))
     return {"id": identity, "username": current["username"], "as_of": scoring["as_of"], "tier": account.tier,
             "activity": account.activity, "score": account.score, "observations": observed,
+            "bio": bio or {"status": "not computed", "templates": []},
             "flags": [{**asdict(f), "source": "computed"} for f in account.flags]
                      + [{**f, "source": "external"} for f in sorted(extra_flags, key=canonical)],
             "protection": reasons, "memberships": memberships, "shared_neighbors": pairs,
@@ -92,6 +93,10 @@ def render_explanation(result: dict) -> str:
             lines.append(f"    {detail}. Path: {item['path']}")
     if not result["protection"]:
         lines.append("  No qualifying protection observed.")
+    lines.append(f"Bio evidence: {result['bio']['status']}.")
+    for template in result["bio"]["templates"]:
+        lines.append(f"  BIO_TEMPLATE {template['id']}: {template['normalized']}. "
+                     f"Least similar variants share {template['intersection']} of {template['union']} word pairs.")
     lines.append("Flags:")
     for flag in result["flags"]:
         lines.append(f"  FLAGGED {display(flag['code'])} (weight {display(flag['weight'])}): {canonical(flag['evidence'])}")

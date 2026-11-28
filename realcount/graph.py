@@ -12,7 +12,7 @@ from typing import Any, Iterator
 os.environ["DO_NOT_TRACK"] = "1"
 import relate  # noqa: E402
 
-from . import protection, rings
+from . import bios, protection, rings
 from .demo_data import DEFAULT_SEED, SOURCE, SCHEMA_VERSION, DemoData, make_demo
 from .signals import (MANAGED_BY, SCORING_VERSION, SIGNALS, Observation, ScoredAccount,
                       analysis_metadata, as_of_time, score_account)
@@ -142,9 +142,6 @@ def _write_store(path: Path, data: DemoData) -> None:
             db.execute("""MATCH (a:Account) WHERE a.pattern IS NOT NULL
                 MERGE (p:Pattern {regex_id:a.pattern}) SET p += $source
                 CREATE (a)-[r:HANDLE_SHAPE]->(p) SET r = $source""", {"source": source})
-            db.execute("""MATCH (a:Account) WHERE a.template IS NOT NULL
-                MERGE (t:Template {id:a.template}) SET t += $source
-                CREATE (a)-[r:BIO_TEMPLATE]->(t) SET r = $source""", {"source": source})
             db.execute("""UNWIND $rows AS r CREATE (p:Post) SET p = r
                 WITH p MATCH (m:Me) CREATE (m)-[r:AUTHORED]->(p) SET r = $source""", {
                     "rows": [asdict(post) for post in data.posts], "source": source,
@@ -269,6 +266,180 @@ def _check_me(db: Any) -> None:
         raise DemoStoreError("Analysis requires exactly one identified synthetic Me node.")
 
 
+BIO_TAG = {"managed_by": bios.OWNER, "analysis_version": bios.VERSION,
+           "synthetic": True, "provenance": SOURCE}
+BIO_FIELDS = set(BIO_TAG) | {"id", "variants", "size", "intersection", "union", "min_similarity"}
+BIO_EDGE_FIELDS = set(BIO_TAG) | {"normalized", "token_count", "min_similarity"}
+BIO_RECOVERY = f"Run realcount bios, then realcount cluster, realcount protect and realcount score. {REUSE_DATABASE}"
+BIO_INDEX = "realcount_bio_text"
+SEARCH_LIMIT = 100
+
+
+def _bio_index(db: Any) -> bool:
+    indexes = [r for r in db.execute("SHOW INDEXES") if r["name"] == BIO_INDEX]
+    if not indexes:
+        return False
+    expected = {"type": "FULLTEXT", "entityType": "NODE", "labelsOrTypes": ["Account"], "properties": ["bio"],
+                "state": "ONLINE"}
+    if len(indexes) != 1 or any(indexes[0][key] != value for key, value in expected.items()):
+        raise DemoStoreError(f"Index {BIO_INDEX} is incompatible. Resolve its name or definition first. {BIO_RECOVERY}")
+    return True
+
+
+def _bio_expected(db: Any, demo_meta: dict):
+    _check_me(db)
+    if demo_meta.get("bio_owner", bios.OWNER) != bios.OWNER:
+        raise DemoStoreError("The bio evidence marker belongs to another owner.")
+    raw = {}
+    for row in db.execute("MATCH (:Me)<-[:FOLLOWS]-(a:Account) WITH DISTINCT a RETURN a.id AS id,a.bio AS bio"):
+        identity = row["id"]
+        if not isinstance(identity, str) or not identity.strip() or identity in raw:
+            raise DemoStoreError("Current followers must have unique nonblank string ids.")
+        raw[identity] = row["bio"]
+    counts, templates = bios.analyze(raw)
+    nodes, edges = [], []
+    for template in templates:
+        similarity = template.intersection / template.union
+        nodes.append({**BIO_TAG, "id": template.id, "size": len(template.members),
+                      "variants": list(template.variants), "intersection": template.intersection,
+                      "union": template.union, "min_similarity": similarity})
+        for member in template.members:
+            tokens = bios.observe(raw[member]).tokens
+            edges.append({"id": member, "template": template.id,
+                          "properties": {**BIO_TAG, "normalized": " ".join(tokens),
+                                         "token_count": len(tokens), "min_similarity": similarity}})
+    output = {"nodes": nodes, "edges": edges}
+    meta = {**BIO_TAG, "version": bios.VERSION, "denominator": len(raw), "threshold": bios.THRESHOLD,
+            "min_tokens": bios.MIN_TOKENS, "coverage": counts, "input_digest": digest(raw),
+            "result_digest": _rows_digest(output), "template_count": len(nodes), "membership_count": len(edges)}
+    return output, meta
+
+
+def _bio_edges(db: Any):
+    return db.execute("MATCH (a)-[e:BIO_TEMPLATE {managed_by:$owner}]->(t) RETURN "
+                      "CASE WHEN a:Account AND EXISTS { MATCH (a)-[:FOLLOWS]->(:Me) } THEN a.id END AS id,"
+                      "CASE WHEN t:Template AND t.managed_by=$owner THEN t.id END AS template,"
+                      "properties(e) AS properties, elementId(e) AS edge,elementId(t) AS target ORDER BY edge",
+                      {"owner": bios.OWNER})
+
+
+def _bio_current(db: Any, demo_meta: dict, meta: dict) -> bool:
+    params = {"owner": bios.OWNER}
+    records = [_owned(r["m"], meta.keys()) for r in db.execute(
+        "MATCH (m:BioAnalysis {managed_by:$owner}) RETURN properties(m) AS m", params)]
+    nodes = [_owned(r["t"], BIO_FIELDS) for r in db.execute(
+        "MATCH (t:Template {managed_by:$owner}) RETURN properties(t) AS t", params)]
+    edges = [{"id": r["id"], "template": r["template"], "properties": _owned(r["properties"], BIO_EDGE_FIELDS)}
+             for r in _bio_edges(db)]
+    stored_meta = {**meta, "coverage": canonical(meta["coverage"])}
+    return (demo_meta.get("bio_owner") == bios.OWNER and canonical(records) == canonical([stored_meta])
+            and _rows_digest({"nodes": nodes, "edges": edges}) == meta["result_digest"])
+
+
+def _bio_changes(db: Any, output: dict, meta: dict):
+    params = {"owner": bios.OWNER}
+    if db.execute("MATCH (t:Template) WHERE t.id IN $ids AND coalesce(t.managed_by,'') <> $owner "
+                  "RETURN count(t) AS n", {**params, "ids": [r["id"] for r in output["nodes"]]}).single()["n"]:
+        raise DemoStoreError("A computed Template id belongs to another owner.")
+    existing = list(_bio_edges(db))
+    preferred = dict.fromkeys((r["target"] for r in existing), 1)
+    preferred.update({r["target"]: 2 for r in existing if r["properties"].keys() - BIO_EDGE_FIELDS})
+    obsolete = _obsolete_nodes(db, "Template", output["nodes"], BIO_FIELDS, bios.OWNER,
+                               "BIO_TEMPLATE", "running bios", key="id", preferred=preferred)
+    obsolete.extend(_obsolete_nodes(db, "BioAnalysis", [meta], set(meta), bios.OWNER,
+                                    "BIO_TEMPLATE", "running bios"))
+    return obsolete, _edge_changes(existing, output["edges"], obsolete, "template", BIO_EDGE_FIELDS,
+                                   "BIO_TEMPLATE", "bios")
+
+
+def _persist_bios(db: Any, output: dict, meta: dict) -> None:
+    params = {"owner": bios.OWNER}
+    obsolete, changes = _bio_changes(db, output, meta)
+    missing = _apply_edge_changes(db, changes, "BIO_TEMPLATE", bios.OWNER)
+    db.execute("MATCH (n) WHERE elementId(n) IN $obsolete DELETE n", {"obsolete": obsolete})
+    db.execute("UNWIND $rows AS row MERGE (t:Template {id:row.id,managed_by:$owner}) SET t += row",
+               {**params, "rows": output["nodes"]})
+    db.execute("UNWIND $rows AS row MATCH (a:Account {id:row.id}), (t:Template {id:row.template,managed_by:$owner}) "
+               "WHERE EXISTS { MATCH (a)-[:FOLLOWS]->(:Me) } CREATE (a)-[e:BIO_TEMPLATE]->(t) SET e=row.properties",
+               {**params, "rows": missing})
+    db.execute("MERGE (m:BioAnalysis {managed_by:$owner}) SET m += $meta",
+               {**params, "meta": {**meta, "coverage": canonical(meta["coverage"])}})
+    db.execute("MATCH (d:DemoMeta) SET d.bio_owner=$owner", params)
+
+
+def bios_store(path: Path = DEFAULT_DATABASE) -> dict:
+    """Refresh bio evidence for current followers of the synthetic owner."""
+    destination = _destination(path)
+    _require_store(destination)
+    with _connect(destination) as db:
+        demo_meta = _metadata(db)
+        output, meta = _bio_expected(db, demo_meta)
+        if _bio_index(db) and _bio_current(db, demo_meta, meta):
+            return {"action": "unchanged", **meta}
+        _bio_changes(db, output, meta)
+    with _connect(destination, read_only=False) as db:
+        db.autocommit = False
+        try:
+            demo_meta = _metadata(db)
+            output, meta = _bio_expected(db, demo_meta)
+            indexed = _bio_index(db)
+            if indexed and _bio_current(db, demo_meta, meta):
+                db.rollback()
+                return {"action": "unchanged", **meta}
+            _persist_bios(db, output, meta)
+            if not indexed:
+                db.execute(f"CREATE FULLTEXT INDEX {BIO_INDEX} FOR (a:Account) ON EACH [a.bio]")
+            if not _bio_index(db) or not _bio_current(db, _metadata(db), meta):
+                raise AnalysisError("Stored bio evidence failed verification.")
+            db.commit()
+            return {"action": "computed", **meta}
+        except Exception:
+            db.rollback()
+            raise
+
+
+def _read_bios(db: Any, demo_meta: dict, *, required: bool = True):
+    if not required and "bio_owner" not in demo_meta:
+        params = {"owner": bios.OWNER}
+        if not any(db.execute(q, params).single()["n"] for q in (
+            "MATCH (n:BioAnalysis {managed_by:$owner}) RETURN count(n) AS n",
+            "MATCH (n:Template {managed_by:$owner}) RETURN count(n) AS n",
+            "MATCH ()-[r:BIO_TEMPLATE {managed_by:$owner}]->() RETURN count(r) AS n",
+        )) and not _bio_index(db):
+            return None
+    if not _bio_index(db):
+        raise PrerequisiteError(f"Bio index {BIO_INDEX} is missing. {BIO_RECOVERY}")
+    try:
+        output, meta = _bio_expected(db, demo_meta)
+    except DemoStoreError as exc:
+        raise PrerequisiteError(f"{exc} {BIO_RECOVERY}") from exc
+    if not _bio_current(db, demo_meta, meta):
+        raise PrerequisiteError(f"Bio evidence is incomplete or stale. {BIO_RECOVERY}")
+    return output, meta
+
+
+def search_bios(path: Path, query: str, limit: int = 10) -> dict:
+    """Retrieve original bio text from a verified, read-only follower index."""
+    _require_store(path)
+    if not isinstance(query, str) or not query.strip():
+        raise DemoStoreError("The bio search query must contain text.")
+    if type(limit) is not int or not 1 <= limit <= SEARCH_LIMIT:
+        raise DemoStoreError(f"Search limit must be an integer from 1 to {SEARCH_LIMIT}.")
+    with _connect(_destination(path)) as db:
+        _, meta = _read_bios(db, _metadata(db))
+        # Include every current candidate before breaking relevance ties by account id.
+        params = {"query": query, "pool": max(1, meta["denominator"]), "limit": limit}
+        try:
+            hits = [dict(r) for r in db.execute(
+                f"MATCH (:Me)<-[:FOLLOWS]-(a:Account) SEARCH a IN (FULLTEXT INDEX {BIO_INDEX} "
+                "FOR $query LIMIT $pool) SCORE AS relevance WITH a,relevance WHERE a.bio IS TYPED STRING NOT NULL "
+                "RETURN DISTINCT a.id AS id,a.username AS username,"
+                "a.bio AS bio,relevance AS score ORDER BY score DESC,id LIMIT $limit", params)]
+        except relate.DatabaseError as exc:
+            raise DemoStoreError(f"Bio search query failed: {exc}") from exc
+        return {"query": query, "limit": limit, "results": hits}
+
+
 def _analysis_inputs(db: Any, metadata: dict[str, Any], clusters: rings.Analysis | None
                      ) -> tuple[ScoredAccount, ...]:
     _check_me(db)
@@ -353,9 +524,10 @@ def _check_analysis(db: Any, accounts: tuple[ScoredAccount, ...], expected: dict
 
 
 def _obsolete_nodes(db: Any, label: str, definitions: list[dict], fields: set[str],
-                    owner: str, edge_type: str, operation: str) -> list[str]:
+                    owner: str, edge_type: str, operation: str, *, key: str = "code",
+                    preferred: dict[str, int] | None = None) -> list[str]:
     """Keep one physical node per definition, preferring nodes that carry other data."""
-    wanted = {row.get("code") for row in definitions}
+    wanted = {row.get(key) for row in definitions}
     records = []
     for row in db.execute(
         f"MATCH (n:{label} {{managed_by:$owner}}) RETURN properties(n) AS props, labels(n) AS labels, "
@@ -373,12 +545,13 @@ def _obsolete_nodes(db: Any, label: str, definitions: list[dict], fields: set[st
             conflicts.append("additional properties " + ", ".join(extra))
         if labels:
             conflicts.append("additional labels " + ", ".join(labels))
-        code = properties.get("code") if "code" in fields else None
+        code = properties.get(key) if key in fields else None
         records.append((row["node"], code, conflicts))
 
     obsolete = []
-    for node, code, conflicts in sorted(records, key=lambda record: (not record[2], record[0])):
-        if (isinstance(code, str) or "code" not in fields) and code in wanted:
+    priority = preferred or {}
+    for node, code, conflicts in sorted(records, key=lambda r: (not r[2], -priority.get(r[0], 0), r[0])):
+        if (isinstance(code, str) or key not in fields) and code in wanted:
             wanted.remove(code)
         elif conflicts:
             detail = ", ".join(conflicts)
@@ -437,7 +610,7 @@ def _score_transaction(path: Path) -> dict[str, object]:
         db.autocommit = False
         try:
             demo_metadata = _metadata(db)
-            clusters = _read_clusters(db, demo_metadata)
+            clusters, _ = _read_context(db, demo_metadata)
             _read_protection(db, demo_metadata)
             accounts = _analysis_inputs(db, demo_metadata, clusters)
             metadata = _analysis_meta(accounts, demo_metadata["reference_time"])
@@ -462,7 +635,7 @@ def read_analysis(path: Path = DEFAULT_DATABASE) -> tuple[tuple[ScoredAccount, .
     _require_store(path)
     with _connect(path) as db:
         meta = _metadata(db)
-        clusters = _read_clusters(db, meta)
+        clusters, _ = _read_context(db, meta)
         _read_protection(db, meta)
         return _read_scores(db, meta, clusters)
 
@@ -488,9 +661,10 @@ def _cluster_inputs(db: Any) -> rings.Analysis:
     neighbors = []
     # Each group of followers comes from one physical target node. Only schema constants enter Cypher.
     for relation, (label, key) in rings.FAMILIES.items():
-        query = (f"MATCH (:Me)<-[:FOLLOWS]-(a:Account)-[:{relation}]->(n:{label}) "
+        owned = "WHERE edge.managed_by=$owner AND n.managed_by=$owner " if relation == "BIO_TEMPLATE" else ""
+        query = (f"MATCH (:Me)<-[:FOLLOWS]-(a:Account)-[edge:{relation}]->(n:{label}) {owned}"
                  f"WITH n, collect(DISTINCT a.id) AS members RETURN n.{key} AS value, members")
-        for row in db.execute(query):
+        for row in db.execute(query, {"owner": bios.OWNER}):
             value = row["value"]
             if isinstance(value, str) and value.strip():
                 neighbors.append(rings.Neighborhood(rings.Feature(relation, value), tuple(row["members"])))
@@ -612,6 +786,7 @@ def cluster_store(path: Path = DEFAULT_DATABASE) -> dict[str, object]:
     _require_store(destination)
     with _connect(destination) as db:
         demo_meta = _metadata(db)
+        _read_bios(db, demo_meta)
         _, _, meta = _expected_clusters(db, demo_meta)
         if _cluster_current(db, demo_meta, meta):
             return {"action": "unchanged", **meta}
@@ -619,6 +794,7 @@ def cluster_store(path: Path = DEFAULT_DATABASE) -> dict[str, object]:
         db.autocommit = False
         try:
             demo_meta = _metadata(db)
+            _read_bios(db, demo_meta)
             _, output, meta = _expected_clusters(db, demo_meta)
             if _cluster_current(db, demo_meta, meta):
                 db.rollback()
@@ -633,9 +809,11 @@ def cluster_store(path: Path = DEFAULT_DATABASE) -> dict[str, object]:
             raise
 
 
-def _read_clusters(db: Any, demo_meta: dict) -> rings.Analysis | None:
-    if "cluster_owner" not in demo_meta and not _cluster_meta_rows(db) and not any(_stored_clusters(db).values()):
-        return None
+def _read_context(db: Any, demo_meta: dict):
+    has_clusters = "cluster_owner" in demo_meta or _cluster_meta_rows(db) or any(_stored_clusters(db).values())
+    bio = _read_bios(db, demo_meta, required=bool(has_clusters))
+    if not has_clusters:
+        return None, bio
     try:
         analysis, _, meta = _expected_clusters(db, demo_meta)
     except DemoStoreError as exc:
@@ -643,7 +821,7 @@ def _read_clusters(db: Any, demo_meta: dict) -> rings.Analysis | None:
     if not _cluster_current(db, demo_meta, meta):
         raise PrerequisiteError("Group analysis is incomplete or stale. Run realcount cluster first. "
                                 f"Follow it with realcount protect and finish with realcount score. {REUSE_DATABASE}")
-    return analysis
+    return analysis, bio
 
 
 def read_report_inputs(path: Path = DEFAULT_DATABASE
@@ -652,10 +830,10 @@ def read_report_inputs(path: Path = DEFAULT_DATABASE
     _require_store(path)
     with _connect(_destination(path)) as db:
         demo_meta = _metadata(db)
-        analysis = _read_clusters(db, demo_meta)
+        analysis, bio = _read_context(db, demo_meta)
         _read_protection(db, demo_meta)
         accounts, scoring = _read_scores(db, demo_meta, analysis)
-        return accounts, scoring, analysis
+        return accounts, {**scoring, "bios": bio[1] if bio else None}, analysis
 
 
 PROTECT_TAG = {"managed_by": protection.OWNER, "analysis_version": protection.VERSION,
@@ -753,36 +931,48 @@ def _persist_protection(db: Any, output: dict, meta: dict) -> None:
                                "PROTECTED_BY", "running protect")
     obsolete.extend(_obsolete_nodes(db, "ProtectionMeta", [meta], PROTECTION_META_FIELDS,
                                     protection.OWNER, "PROTECTED_BY", "running protect"))
-    missing = {(edge["id"], edge["code"]): edge for edge in output["edges"]}
-    discarded = []
-    updates = []
-    # Keep an annotated edge when an unannotated duplicate connects the same records.
-    for row in sorted(_protection_edges(db), key=lambda r: not (r["properties"].keys() - PROTECTION_EDGE_FIELDS)):
-        code = row["code"]
-        desired = None
-        if row["target"] not in obsolete and isinstance(code, str):
-            desired = missing.pop((row["id"], code), None)
-        if desired is not None:
-            if canonical(_owned(row["properties"], PROTECTION_EDGE_FIELDS)) != canonical(desired["properties"]):
-                updates.append({"edge": row["edge"], "properties": desired["properties"]})
-        else:
-            extra = row["properties"].keys() - PROTECTION_EDGE_FIELDS
-            if extra:
-                raise DemoStoreError(f"Cannot retire PROTECTED_BY {row['edge']}: additional properties "
-                                     f"{', '.join(sorted(extra))}. Move these properties before running protect.")
-            discarded.append(row["edge"])
-    db.execute("MATCH ()-[p:PROTECTED_BY {managed_by:$owner}]->() WHERE elementId(p) IN $discarded DELETE p",
-               {**params, "discarded": discarded})
+    changes = _edge_changes(_protection_edges(db), output["edges"], obsolete, "code", PROTECTION_EDGE_FIELDS,
+                            "PROTECTED_BY", "protect")
+    missing = _apply_edge_changes(db, changes, "PROTECTED_BY", protection.OWNER)
     db.execute("MATCH (n) WHERE elementId(n) IN $obsolete DELETE n", {"obsolete": obsolete})
-    db.execute("UNWIND $rows AS row MATCH ()-[p:PROTECTED_BY]->() WHERE elementId(p)=row.edge "
-               "SET p += row.properties", {"rows": updates})
     db.execute("UNWIND $rows AS row MERGE (r:Rule {managed_by:$owner,code:row.code}) SET r += row",
                {**params, "rows": output["rules"]})
     db.execute("UNWIND $rows AS row MATCH (a:Account {id:row.id}), (r:Rule {managed_by:$owner,code:row.code}) "
                "WHERE EXISTS { MATCH (a)-[:FOLLOWS]->(:Me) } CREATE (a)-[p:PROTECTED_BY]->(r) "
-               "SET p=row.properties", {**params, "rows": list(missing.values())})
+               "SET p=row.properties", {**params, "rows": missing})
     db.execute("MERGE (m:ProtectionMeta {managed_by:$owner}) SET m += $meta", {**params, "meta": meta})
     db.execute("MATCH (d:DemoMeta) SET d.protection_owner=$owner", params)
+
+
+def _edge_changes(existing, expected, obsolete, key, fields, relation, command):
+    missing = {(edge["id"], edge[key]): edge for edge in expected}
+    discarded = []
+    updates = []
+    # Keep an annotated edge when an unannotated duplicate connects the same records.
+    for row in sorted(existing, key=lambda r: not (r["properties"].keys() - fields)):
+        code = row[key]
+        desired = None
+        if row["target"] not in obsolete and isinstance(code, str) and isinstance(row["id"], str):
+            desired = missing.pop((row["id"], code), None)
+        if desired is not None:
+            if canonical(_owned(row["properties"], fields)) != canonical(desired["properties"]):
+                updates.append({"edge": row["edge"], "properties": desired["properties"]})
+        else:
+            extra = row["properties"].keys() - fields
+            if extra:
+                raise DemoStoreError(f"Cannot retire {relation} {row['edge']}: additional properties "
+                                     f"{', '.join(sorted(extra))}. Move these properties before running {command}.")
+            discarded.append(row["edge"])
+    return discarded, updates, list(missing.values())
+
+
+def _apply_edge_changes(db, changes, relation, owner):
+    discarded, updates, missing = changes
+    db.execute(f"MATCH ()-[p:{relation} {{managed_by:$owner}}]->() WHERE elementId(p) IN $discarded DELETE p",
+               {"owner": owner, "discarded": discarded})
+    db.execute(f"UNWIND $rows AS row MATCH ()-[p:{relation}]->() WHERE elementId(p)=row.edge "
+               "SET p += row.properties", {"rows": updates})
+    return missing
 
 
 def protect_store(path: Path = DEFAULT_DATABASE) -> dict:
@@ -818,6 +1008,7 @@ def explain_account(path: Path, identity: str) -> dict:
     with _connect(_destination(path)) as db:
         meta = _metadata(db)
         _check_me(db)
+        clusters, bio = _read_context(db, meta)
         handle = identity.startswith("@")
         needle = identity[1:].casefold() if handle else identity
         matches = []
@@ -831,7 +1022,6 @@ def explain_account(path: Path, identity: str) -> dict:
             raise DemoStoreError(f"No current follower matches {identity!r}. Use an account id or @username.")
         if len(matches) > 1:
             raise DemoStoreError(f"Ambiguous follower {identity!r}. Use a unique account id.")
-        clusters = _read_clusters(db, meta)
         protections = _read_protection(db, meta)
         accounts, scoring = _read_scores(db, meta, clusters)
         current = matches[0]
@@ -841,4 +1031,15 @@ def explain_account(path: Path, identity: str) -> dict:
             "WHERE coalesce(f.managed_by,'') <> $owner RETURN s.code AS code,f.weight AS weight,"
             "f.evidence AS evidence,properties(s) AS target,properties(f) AS edge",
             {"id": current["id"], "owner": MANAGED_BY})]
-        return build_explanation(account, current, scoring, clusters, protections, extra_flags)
+        templates = []
+        if bio:
+            output, _ = bio
+            definitions = {row["id"]: row for row in output["nodes"]}
+            for edge in output["edges"]:
+                if edge["id"] == current["id"]:
+                    template = definitions[edge["template"]]
+                    templates.append({**_owned(template, BIO_FIELDS - BIO_TAG.keys()),
+                                      **_owned(edge["properties"], BIO_EDGE_FIELDS - BIO_TAG.keys())})
+        bio_evidence = {"status": bios.observe(account.observation.bio).status if bio else "not computed",
+                        "templates": templates}
+        return build_explanation(account, current, scoring, clusters, protections, extra_flags, bio=bio_evidence)

@@ -32,7 +32,7 @@ def test_reopen_counts_and_edges(persisted):
     assert summary["unknown_last_post"] == 20
     assert summary["computed_results"] == 0
     assert summary["relationships"] == {
-        "ARRIVED_IN": 2000, "AUTHORED": 4, "BIO_TEMPLATE": 25,
+        "ARRIVED_IN": 2000, "AUTHORED": 4,
         "CREATED_IN": 2000, "ENGAGED": 240, "FOLLOWS": 2020,
         "HANDLE_SHAPE": 40, "HAS_AVATAR": 2000, "INCLUDES": 8, "SAW": 3900,
     }
