@@ -48,6 +48,7 @@ def audit(tmp_path):
 
 
 def test_four_graph_rules_protect_one_member_and_preserve_all_flags(audit):
+    output(audit, "bios")
     output(audit, "cluster")
     run(audit, "protect")
     output(audit, "score")
@@ -383,7 +384,7 @@ def test_follow_departure_recovery_commands_target_the_selected_store(audit):
     local_default.parent.mkdir()
     shutil.copyfile(bundled, local_default)
     audit = audit.rename(audit.parent / 'audit $sample`t.rl')
-    for command in ("cluster", "protect", "score"):
+    for command in ("bios", "cluster", "protect", "score"):
         output(audit, command)
     change(audit, "MATCH (:Account {id:'a'})-[f:FOLLOWS]->(:Me) DELETE f")
 
@@ -400,9 +401,9 @@ def test_follow_departure_recovery_commands_target_the_selected_store(audit):
     stale = invoke("report")
     assert stale.returncode == 1, stale.stderr
     steps = re.findall(r"realcount (\w+)", stale.stderr)
-    assert steps == ["cluster", "protect", "score"]
+    assert steps == ["bios", "cluster", "protect", "score"]
     assert "original --database argument" in stale.stderr
-    assert audit.name not in stale.stderr.split("realcount cluster", 1)[1]
+    assert audit.name not in stale.stderr.split("realcount bios", 1)[1]
     for step in steps:
         repair = invoke(step)
         assert repair.returncode == 0, repair.stderr
@@ -427,9 +428,9 @@ def test_missing_store_points_to_demo_on_the_original_database(tmp_path, subtest
     for command in consumers:
         with subtests.test(command=command):
             path = tmp_path / f"missing {command} $sample`t.rl"
-            identity = ["a"] if command == "explain" else []
+            arguments = {"explain": ["a"], "search-bios": ["water"]}.get(command, [])
             error = subprocess.run(
-                [cli, command, *identity, "--database", str(path)], capture_output=True, text=True,
+                [cli, command, *arguments, "--database", str(path)], capture_output=True, text=True,
             )
             assert error.returncode == 1, error.stderr
             assert f"Database does not exist: {path}." in error.stderr

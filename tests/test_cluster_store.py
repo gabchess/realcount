@@ -35,6 +35,7 @@ def small(tmp_path):
             change(path, f"CREATE (n:{label} {{{key}:$value}}) SET n += $source "
                    f"WITH n MATCH (a:Account) WHERE a.id IN $ids CREATE (a)-[r:{relation}]->(n) "
                    "SET r = $source", value=members, ids=list(members))
+    graph.bios_store(path)
     graph.protect_store(path)
     return path
 
@@ -54,13 +55,13 @@ def test_cli_overlap_examples_strength_and_graph_paths(small):
     assert (rings["group_count"], rings["account_count"], rings["percent"]) == (2, 9, 81.82)
     assert [r["size"] for r in rings["groups"]] == [5, 5]
     assert {tuple(e["id"] for e in r["examples"]) for r in rings["groups"]} == {("a","b","c"), ("e","f","g")}
-    assert all(r["strength"] == 5 for r in rings["groups"])
+    assert all(r["strength"] == 4 for r in rings["groups"])
     evidence = rows(small, "MATCH (a)-[r:LOOKS_LIKE]->(b) RETURN a.id AS a, b.id AS b, "
                     "r.shared AS shared, r.family_count AS families")
-    assert len(evidence) == 21 and all(r["a"] < r["b"] and r["families"] == 5 for r in evidence)
+    assert len(evidence) == 21 and all(r["a"] < r["b"] and r["families"] == 4 for r in evidence)
     assert {(f["relation"], f["label"], f["key"]) for f in json.loads(evidence[0]["shared"])} == {
         ("HAS_AVATAR","Avatar","hash"), ("CREATED_IN","Cohort","week"), ("ARRIVED_IN","FollowWave","window"),
-        ("HANDLE_SHAPE","Pattern","regex_id"), ("BIO_TEMPLATE","Template","id")}
+        ("HANDLE_SHAPE","Pattern","regex_id")}
     assert "81.82%" in invoke("report", small).output
 
 
@@ -98,6 +99,7 @@ def test_cluster_uses_physical_typed_neighbors_and_current_followers(small):
                "CREATE (a)-[r:BIO_TEMPLATE]->(n) SET r=$source", value=value)
     change(small, "CREATE (n:Pattern {regex_id:'observed'}) SET n += $source WITH n MATCH (a:Account) "
            "WHERE a.id IN ['a','b','c'] CREATE (a)-[r:HANDLE_SHAPE]->(n) SET r=$source")
+    graph.bios_store(small)
     graph.cluster_store(small)
     assert rows(small, "MATCH (a)-[r:LOOKS_LIKE]->(b) RETURN a.id AS a,b.id AS b,r.family_count AS n") == [
         {"a":"a","b":"b","n":2}]
@@ -130,6 +132,7 @@ def test_report_rejects_stale_groups_including_ungrouped_edges(small, mutation):
     assert report.exit_code == 1 and "realcount cluster" in report.output
     assert "original --database argument" in report.output
     assert small.read_bytes() == before
+    graph.bios_store(small)
     assert graph.cluster_store(small)["action"] == "clustered"
 
 
@@ -138,6 +141,7 @@ def test_cleanup_preserves_other_owners_and_rolls_back_on_future_reference(small
     change(small, "MATCH (r:Ring)<-[:MEMBER_OF]-(:Account {id:'a'}) CREATE (d:Decision) "
            "SET d=$source CREATE (d)-[ref:TARGETS]->(r) SET ref=$source")
     change(small, "MATCH (a:Account {id:'a'})-[r:FOLLOWS]->() DELETE r")
+    graph.bios_store(small)
     before = rows(small, "MATCH (a)-[r]->(b) RETURN elementId(r) AS id ORDER BY id")
     with pytest.raises(graph.DemoStoreError, match="reference"):
         graph.cluster_store(small)
@@ -153,7 +157,7 @@ def test_cleanup_preserves_other_owners_and_rolls_back_on_future_reference(small
 
 def test_failed_cluster_rolls_back_writes(small, monkeypatch):
     graph.cluster_store(small)
-    change(small, "MATCH (n:Template) SET n.id='changed'")
+    change(small, "MATCH (n:Pattern) SET n.regex_id='changed'")
     snapshot = "MATCH ()-[r:LOOKS_LIKE]->() RETURN elementId(r) AS id,r.shared AS shared ORDER BY id"
     before = rows(small, snapshot)
     original = graph._persist_clusters

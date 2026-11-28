@@ -47,6 +47,8 @@ def _group_coverage(analysis: Analysis, accounts: list[ScoredAccount]) -> dict:
 
 def build_report(accounts: tuple[ScoredAccount, ...], metadata: dict[str, object],
                  clusters: Analysis | None = None) -> dict[str, object]:
+    metadata = metadata.copy()
+    bios = metadata.pop("bios", None)
     ordered = sorted(accounts, key=lambda a: (display(a.observation.username or ""), a.observation.id))
     denominator = len(ordered)
 
@@ -65,7 +67,7 @@ def build_report(accounts: tuple[ScoredAccount, ...], metadata: dict[str, object
         for code in codes:
             rule_counts[code] += 1
 
-    return {"metadata": metadata,
+    return {"metadata": metadata, "bios": bios or "not computed",
             "tiers": {code: {"label": label, **group([a for a in ordered if a.tier == code])}
                       for code, label in TIERS.items()},
             "signals": {s.code: {"label": s.label, "explain": s.explain,
@@ -103,6 +105,10 @@ def render_text(report: dict) -> str:
         show(group["label"], group)
     lines.append("")
     show("Unknown activity coverage", report["unknown_activity"])
+    bios = report["bios"]
+    if isinstance(bios, dict):
+        lines.append(f"Bio templates: {bios['template_count']}. Follower memberships: {bios['membership_count']}.")
+        lines.append("Bio coverage: " + ", ".join(f"{status} {count}" for status, count in bios["coverage"].items()))
     rings = report["rings"]
     if isinstance(rings, dict):
         lines.extend(["", f"Look-alike groups: {rings['group_count']}. "
