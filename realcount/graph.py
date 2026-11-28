@@ -2,10 +2,13 @@
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
+from uuid import uuid4
 from typing import Any, Iterator
 
 # Set before importing the engine or opening any database.
@@ -1044,3 +1047,227 @@ def explain_account(path: Path, identity: str, *, exact_id: bool = False) -> dic
         bio_evidence = {"status": bios.observe(account.observation.bio).status if bio else "not computed",
                         "templates": templates}
         return build_explanation(account, current, scoring, clusters, protections, extra_flags, bio=bio_evidence)
+
+
+REVIEW_OWNER = "realcount.review.v1"
+REVIEW_TAG = {"managed_by": REVIEW_OWNER, "synthetic": True, "provenance": SOURCE}
+
+
+def _review_context(db: Any, path: Path) -> str:
+    """Bind consent to this file and all source observations, excluding our own ledger."""
+    file = path.stat()
+    signature = hashlib.sha256(canonical([REVIEW_OWNER, str(path), file.st_dev, file.st_ino]).encode())
+    queries = (
+        "MATCH (n) WHERE coalesce(n.managed_by,'') <> $owner OR NOT (n:Decision OR n:Action) "
+        "RETURN elementId(n) AS id, labels(n) AS labels, properties(n) AS props ORDER BY id",
+        "MATCH (n)-[e]->(m) WHERE coalesce(e.managed_by,'') <> $owner "
+        "RETURN elementId(e) AS id, elementId(n) AS src, type(e) AS kind, elementId(m) AS dst, "
+        "properties(e) AS props ORDER BY id",
+    )
+    for query in queries:
+        for row in db.execute(query, {"owner": REVIEW_OWNER}):
+            signature.update(canonical(dict(row)).encode())
+            signature.update(b"\n")
+    return signature.hexdigest()
+
+
+def _review_metadata(db):
+    try:
+        return _metadata(db)
+    except DemoStoreError as exc:
+        raise DemoStoreError(f"{exc} Restore a supported synthetic working copy and rerun realcount plan. "
+                             f"{REUSE_DATABASE}") from exc
+
+
+def _review_accounts(db: Any) -> tuple[list[dict], dict]:
+    meta = _review_metadata(db)
+    clusters, _ = _read_context(db, meta)
+    _read_protection(db, meta)
+    accounts, _ = _read_scores(db, meta, clusters)
+    rows = []
+    for account in accounts:
+        if account.tier == "healthy":
+            continue
+        obs = account.observation
+        rows.append({"id": obs.id, "username": obs.username, "tier": account.tier,
+                     "activity": account.activity, "score": account.score,
+                     "flags": [asdict(flag) for flag in account.flags],
+                     "protection": [json.loads(raw) for raw in obs.protection],
+                     "eligible": account.tier != "protected"})
+    rows.sort(key=lambda row: (not row["eligible"], row["id"]))
+    return rows, {"as_of": meta["reference_time"], "provenance": meta["provenance"], "followers": len(accounts)}
+
+
+@contextmanager
+def _review_connection(path: Path, *, write: bool = False):
+    destination = _destination(path)
+    _require_store(destination)
+    try:
+        with _connect(destination, read_only=not write) as db:
+            if write:
+                db.autocommit = False
+            try:
+                yield db, destination
+                if write:
+                    db.commit()
+            except Exception:
+                if write:
+                    db.rollback()
+                raise
+    except (relate.Error, OSError) as exc:
+        raise DemoStoreError("Could not open or update the review. Close other writers, restore a supported "
+                             f"synthetic store if needed, then run realcount plan. {REUSE_DATABASE}") from exc
+
+
+def _review_page(context, accounts, history, limit, offset):
+    if limit < 1 or offset < 0:
+        raise DemoStoreError("Choose a positive page size and a nonnegative offset.")
+    statuses = {e["id"]: e["steps"]["block"]["status"] for e in history
+                if e["context"] == context and e["steps"]["block"]["status"] != "superseded"}
+    page = [{**row, "status": statuses.get(row["id"], "unselected")} for row in accounts[offset:offset + limit]]
+    pending = [e for e in history if e["steps"]["block"]["status"] == "approved"]
+    token = digest([context, limit, offset, history])
+    return {"mode": "dry-run", "review_token": f"{offset}.{limit}.{token}", "accounts": page,
+            "total": len(accounts), "protected": sum(not row["eligible"] for row in accounts),
+            "pending": len(pending), "stale_pending": sum(e["context"] != context for e in pending),
+            "history": history, "real_removals": 0}
+
+
+def plan_review(path: Path = DEFAULT_DATABASE, limit: int = 25, offset: int = 0) -> dict:
+    """Read one review page and its consent token without writing to the file."""
+    with _review_connection(path) as (db, destination):
+        context, accounts, history, audit = _review_data(db, destination)
+        return {**_review_page(context, accounts, history, limit, offset), "audit": audit}
+
+
+_REVIEW_HISTORY_ERROR = "The saved simulation history is incomplete or inconsistent. Restore a working copy before retrying."
+
+
+def _review_history(db: Any) -> list[dict]:
+    """Read both approved steps through their Decision and exact Account."""
+    params = {"owner": REVIEW_OWNER}
+    decisions = {}
+    actions = set()
+    for row in db.execute(
+        "MATCH (d:Decision {managed_by:$owner})-[r:APPROVES {managed_by:$owner}]->"
+        "(a:Action {managed_by:$owner})-[e:TARGETS {managed_by:$owner}]->(t:Account) "
+        "RETURN properties(d) AS decision, properties(a) AS action, elementId(a) AS action_node, "
+        "elementId(t) AS target_node ORDER BY d.at, d.id, a.step", params
+    ):
+        d, a = row["decision"], row["action"]
+        step = a.get("step")
+        if (not all(isinstance(d.get(k), str) and d[k] for k in ("id", "context", "at", "target_id", "target_node"))
+                or d.get("by") != "user" or d.get("mode") != "dry-run" or d.get("owner_id") != "synthetic-me"
+                or a.get("kind") != "soft_block" or a.get("mode") != "dry-run"
+                or step not in ("block", "unblock") or a.get("decision_id") != d["id"]
+                or a.get("target_id") != d["target_id"] or row["target_node"] != d["target_node"]
+                or a.get("status") not in ("approved", "superseded", f"simulated_{step}")
+                or not isinstance(a.get("at"), str) or row["action_node"] in actions):
+            raise DemoStoreError(_REVIEW_HISTORY_ERROR)
+        entry = decisions.setdefault(d["id"], {"decision_id": d["id"], "id": d["target_id"],
+                                     "at": d["at"], "context": d["context"], "steps": {}})
+        if step in entry["steps"]:
+            raise DemoStoreError(_REVIEW_HISTORY_ERROR)
+        entry["steps"][step] = {"status": a["status"], "at": a["at"]}
+        actions.add(row["action_node"])
+    for label, expected in (("Decision", len(decisions)), ("Action", len(actions))):
+        if db.execute(f"MATCH (n:{label} {{managed_by:$owner}}) RETURN count(n) AS n", params).single()["n"] != expected:
+            raise DemoStoreError(_REVIEW_HISTORY_ERROR)
+    for entry in decisions.values():
+        steps = entry["steps"]
+        if set(steps) != {"block", "unblock"}:
+            raise DemoStoreError(_REVIEW_HISTORY_ERROR)
+        pair = (steps["block"]["status"], steps["unblock"]["status"])
+        if pair not in (("approved", "approved"), ("superseded", "superseded"), ("simulated_block", "simulated_unblock")):
+            raise DemoStoreError(_REVIEW_HISTORY_ERROR)
+    return list(decisions.values())
+
+
+def _review_data(db, path):
+    accounts, audit = _review_accounts(db)
+    context = _review_context(db, path)
+    history = _review_history(db)
+    return context, accounts, history, audit
+
+
+def _set_step_statuses(db, decisions, *, supersede=False):
+    if not decisions:
+        return
+    updated = db.execute(
+        "MATCH (a:Action {managed_by:$owner,status:'approved'}) WHERE a.decision_id IN $decisions "
+        "SET a.status = CASE WHEN $supersede THEN 'superseded' ELSE 'simulated_' + a.step END, a.at=$at "
+        "RETURN count(a) AS n",
+        {"owner": REVIEW_OWNER, "decisions": decisions, "supersede": supersede,
+         "at": datetime.now(timezone.utc).isoformat()}).single()["n"]
+    if updated != 2 * len(decisions):
+        raise DemoStoreError(_REVIEW_HISTORY_ERROR)
+
+
+def _review_window(token: str) -> tuple[int, int]:
+    try:
+        start, maximum, _ = token.split(".")
+        return int(start), int(maximum)
+    except (AttributeError, ValueError) as exc:
+        raise DemoStoreError("Run realcount plan and supply its review token.") from exc
+
+
+def _check_selection(page, ids, token):
+    if token != page["review_token"]:
+        raise DemoStoreError("The reviewed store, queue or evidence changed. Run realcount plan and select again.")
+    eligible = {r["id"] for r in page["accounts"] if r["eligible"] and r["status"] == "unselected"}
+    if not set(ids) <= eligible:
+        raise DemoStoreError("Select only unapproved eligible IDs on the reviewed page. Protected accounts are excluded.")
+
+
+def approve_review(path: Path, ids: list[str], token: str) -> dict:
+    """Save only the checked exact IDs from the displayed evidence in one transaction."""
+    _require_store(path)
+    offset, limit = _review_window(token)
+    if not ids or len(set(ids)) != len(ids):
+        raise DemoStoreError("Select one or more distinct exact account IDs for simulation.")
+    # Even rolling back a writable Relate connection can update file bookkeeping.
+    _check_selection(plan_review(path, limit, offset), ids, token)
+    with _review_connection(path, write=True) as (db, destination):
+        context, accounts, history, _ = _review_data(db, destination)
+        page = _review_page(context, accounts, history, limit, offset)
+        _check_selection(page, ids, token)
+        stale = [e["decision_id"] for e in history if e["context"] != context
+                 and e["steps"]["block"]["status"] == "approved"]
+        _set_step_statuses(db, stale, supersede=True)
+        at = datetime.now(timezone.utc).isoformat()
+        created = db.execute(
+            "UNWIND $choices AS row MATCH (t:Account {id:row.target}) WHERE EXISTS { MATCH (t)-[:FOLLOWS]->(:Me) } "
+            "CREATE (d:Decision) SET d=$tag, d.id=row.decision, d.target_id=row.target, d.target_node=elementId(t), "
+            "d.by='user', d.owner_id=$owner_id, d.at=$at, d.context=$context, d.mode='dry-run' "
+            "WITH d,t UNWIND ['block','unblock'] AS step CREATE (d)-[r:APPROVES]->(a:Action)-[e:TARGETS]->(t) "
+            "SET r=$tag,e=$tag,a=$tag,a.kind='soft_block',a.step=step,a.mode='dry-run',a.status='approved', "
+            "a.decision_id=d.id,a.target_id=t.id,a.at=$at RETURN count(a) AS n",
+            {"tag": REVIEW_TAG, "owner_id": "synthetic-me", "at": at, "context": context,
+             "choices": [{"decision": uuid4().hex, "target": target} for target in ids]}).single()["n"]
+        if created != 2 * len(ids):
+            raise DemoStoreError(_REVIEW_HISTORY_ERROR)
+        return {"mode": "dry-run", "approved": ids, "real_removals": 0}
+
+
+def execute_review(path: Path = DEFAULT_DATABASE, *, review_token: str | None = None) -> dict:
+    """Simulate both steps for every current approval; never change a follow edge."""
+    result = {"mode": "dry-run", "simulated": 0, "real_removals": 0}
+    changed = "The reviewed store, queue or evidence changed. Run realcount plan and review again."
+    with _review_connection(path) as (db, destination):
+        reviewed_context, accounts, reviewed_history, _ = _review_data(db, destination)
+        if review_token is not None:
+            offset, limit = _review_window(review_token)
+            if _review_page(reviewed_context, accounts, reviewed_history, limit, offset)["review_token"] != review_token:
+                raise DemoStoreError(changed)
+        if not any(e["steps"]["block"]["status"] == "approved" for e in reviewed_history):
+            return result
+    with _review_connection(path, write=True) as (db, destination):
+        context, accounts, history, _ = _review_data(db, destination)
+        if (context, history) != (reviewed_context, reviewed_history):
+            raise DemoStoreError(changed)
+        pending = [e for e in history if e["steps"]["block"]["status"] == "approved"]
+        eligible = {a["id"] for a in accounts if a["eligible"]}
+        if any(e["context"] != context or e["id"] not in eligible for e in pending):
+            raise DemoStoreError("Approval evidence changed. Run realcount plan and approve a fresh selection.")
+        _set_step_statuses(db, [e["decision_id"] for e in pending])
+        return {**result, "simulated": len(pending)}

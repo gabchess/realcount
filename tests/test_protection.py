@@ -428,7 +428,8 @@ def test_missing_store_points_to_demo_on_the_original_database(tmp_path, subtest
     for command in consumers:
         with subtests.test(command=command):
             path = tmp_path / f"missing {command} $sample`t.rl"
-            arguments = {"explain": ["a"], "search-bios": ["water"]}.get(command, [])
+            arguments = {"explain": ["a"], "search-bios": ["water"],
+                         "approve": ["a", "--review-token", "invalid"]}.get(command, [])
             error = subprocess.run(
                 [cli, command, *arguments, "--database", str(path)], capture_output=True, text=True,
             )

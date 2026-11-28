@@ -7,6 +7,7 @@ from typing import Annotated
 
 import typer
 
+from . import graph
 from .demo_data import DEFAULT_SEED
 from .graph import (DEFAULT_DATABASE, DemoStoreError, bios_store, build_demo, cluster_store, inspect_store,
                     protect_store, explain_account, read_report_inputs, score_store, search_bios, SEARCH_LIMIT)
@@ -150,7 +151,7 @@ def ui(
     database: Annotated[str, typer.Option("--database", "-d", help="Literal path to a synthetic .rl store.")] = str(DEFAULT_DATABASE),
     port: Annotated[int, typer.Option(min=1024, max=65535, help="Local dashboard port.")] = 8501,
 ) -> None:
-    """Open a read-only dashboard at 127.0.0.1 after checking the saved analysis."""
+    """Open the local audit and simulation dashboard at 127.0.0.1."""
     from .dashboard import launch
 
     try:
@@ -172,6 +173,48 @@ def report(
     except (DemoStoreError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
+
+
+@app.command()
+def plan(
+    database: Annotated[Path, typer.Option("--database", "-d")] = DEFAULT_DATABASE,
+    maximum: Annotated[int, typer.Option("--max", min=1, help="Maximum followers on this review page.")] = 25,
+    offset: Annotated[int, typer.Option(min=0, help="Skip followers from preceding review pages.")] = 0,
+) -> None:
+    """Read an unchecked review page. Planning grants no approval."""
+    _review_result(graph.plan_review, database, maximum, offset)
+
+
+def _review_result(operation, *args):
+    try:
+        typer.echo(json.dumps(json_value(operation(*args)), indent=2))
+    except (DemoStoreError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
+@app.command()
+def approve(
+    account_ids: Annotated[list[str], typer.Argument(help="Exact IDs selected on one review page.")],
+    review_token: Annotated[str, typer.Option("--review-token", help="Token from that plan page.")],
+    database: Annotated[Path, typer.Option("--database", "-d")] = DEFAULT_DATABASE,
+) -> None:
+    """Approve selected followers for local simulation only."""
+    _review_result(graph.approve_review, database, account_ids, review_token)
+
+
+@app.command()
+def execute(
+    database: Annotated[Path, typer.Option("--database", "-d")] = DEFAULT_DATABASE,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Simulate the approved queue (default).")] = True,
+    confirm: Annotated[bool, typer.Option("--confirm", help="Live execution is unavailable.")] = False,
+    live: Annotated[bool, typer.Option("--live", help="Live execution is unavailable.")] = False,
+) -> None:
+    """Run approved simulations and report zero real removals."""
+    if confirm or live or not dry_run:
+        typer.echo("Live execution is unavailable. Run realcount execute --dry-run.", err=True)
+        raise typer.Exit(1)
+    _review_result(graph.execute_review, database)
 
 
 if __name__ == "__main__":
