@@ -34,7 +34,7 @@ def read_audit(path: Path, account_id: str | None = None) -> Audit:
     accounts, metadata, clusters = graph.read_report_inputs(path)
     provenance = graph.inspect_store(path)["metadata"]
     current = {a.observation.id for a in accounts}
-    explanation = graph.explain_account(path, account_id) if account_id in current else None
+    explanation = graph.explain_account(path, account_id, exact_id=True) if account_id in current else None
     if hashlib.sha256(path.read_bytes()).digest() != before:
         raise graph.DemoStoreError("The store changed while reading. Close other writers and reload the store.")
     return Audit(accounts, build_report(accounts, metadata, clusters), clusters, provenance, explanation)
@@ -43,7 +43,7 @@ def read_audit(path: Path, account_id: str | None = None) -> Audit:
 def pair_dot(identity: str, pair: dict) -> str:
     """Draw one verified pair with quoted labels and fixed node identifiers."""
     quote = lambda value: json.dumps(str(value), ensure_ascii=False)
-    lines = ["digraph {", 'graph [rankdir=TB, bgcolor="#FFFFFF"];',
+    lines = ["digraph {", 'graph [rankdir=LR, bgcolor="#FFFFFF"];',
              'node [shape=box, style="rounded,filled", fillcolor="#F4F6F8", color="#64748B", '
              'fontcolor="#17212B", fontname="sans-serif"];',
              'edge [color="#64748B", fontcolor="#17212B", fontname="sans-serif"];',

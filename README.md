@@ -185,7 +185,7 @@ Choose a database and a different port with:
 
 That command serves [port 8502](http://127.0.0.1:8502). Ports must be between 1024 and 65535. Quote paths containing spaces using your shell's literal-string syntax.
 
-The server binds to `127.0.0.1` with Streamlit telemetry disabled. Its controls read the selected store without changing it. The initial validation happens before the server starts. Every interaction checks the file again; Reload store also rereads it.
+The server binds to `127.0.0.1` with Streamlit telemetry disabled. Its controls read the selected store without changing it. Validation runs before startup and whenever you change views or selections. Use Reload store to reread and validate the file. Opening already loaded details uses the displayed snapshot without requesting fresh data.
 
 Overview separates exclusive tiers from overlapping coverage. In Groups, choose any member and open its account evidence. Back to group preserves that selection. The Account view also offers every current follower by exact ID, including duplicate usernames.
 

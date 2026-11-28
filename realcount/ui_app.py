@@ -242,7 +242,9 @@ def main(path: Path, original_database: str):
         st.text(original_database)
         st.text("Resolved local file:")
         st.text(str(path))
-        st.caption("Read-only. Every interaction checks the store again. Reload never generates or refreshes data.")
+        st.caption("Read-only. Changing views or selections checks the store again; Reload store also validates it. "
+                   "Opening loaded details uses the displayed snapshot without requesting fresh data. "
+                   "Reload never generates or refreshes data.")
     try:
         with st.spinner("Reading and checking the local audit..."):
             audit = read_audit(path, st.session_state.get("account_id"))

@@ -1001,7 +1001,8 @@ def protect_store(path: Path = DEFAULT_DATABASE) -> dict:
             raise
 
 
-def explain_account(path: Path, identity: str) -> dict:
+def explain_account(path: Path, identity: str, *, exact_id: bool = False) -> dict:
+    """Resolve IDs literally when requested; otherwise accept IDs or @usernames."""
     from .explain import build_explanation
 
     _require_store(path)
@@ -1009,7 +1010,7 @@ def explain_account(path: Path, identity: str) -> dict:
         meta = _metadata(db)
         _check_me(db)
         clusters, bio = _read_context(db, meta)
-        handle = identity.startswith("@")
+        handle = not exact_id and identity.startswith("@")
         needle = identity[1:].casefold() if handle else identity
         matches = []
         for row in db.execute("MATCH (a:Account)-[:FOLLOWS]->(:Me) WITH DISTINCT a "

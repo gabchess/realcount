@@ -128,12 +128,45 @@ def test_duplicate_usernames_and_markup_are_literal_and_selectable_by_id(tmp_pat
     assert all("example.invalid" not in e.value for e in at.markdown)
 
 
+@pytest.mark.parametrize("peer_username", ["a", "unrelated"])
+def test_leading_at_id_keeps_its_identity_tier_and_engagement_receipt(tmp_path, peer_username):
+    path = small_store(tmp_path / "small.rl", [
+        {"id": "@a", "username": "protected_fan"}, {"id": "b", "username": peer_username}])
+    tag = {"synthetic": True, "provenance": SOURCE}
+    change(path, "MATCH (m:Me),(a:Account {id:'@a'}) CREATE (p:Post {id:'fan-post'}) "
+           "SET p += $tag CREATE (m)-[w:AUTHORED]->(p),(a)-[e:ENGAGED]->(p) "
+           "SET w=$tag,e=$tag,e.kind='reply',e.at='2026-11-27T12:00:00Z'", tag=tag)
+    graph.protect_store(path)
+    graph.score_store(path)
+    before = path.read_bytes()
+    at = dashboard(path)
+    at.radio[0].set_value("Account").run()
+    at.selectbox(key="_account_choice").select("@a").run()
+    next(b for b in at.button if b.label == "Inspect selected follower").click().run()
+    assert not at.exception and not at.error
+    content = [e.value for e in at.text]
+    assert "@protected_fan | @a" in content
+    assert "Tier: Protected by graph evidence" in content
+    assert "reply on post fan-post at 2026-11-27T12:00:00Z; owner synthetic-me." in content
+    assert "(Account)-[:ENGAGED]->(Post)<-[:AUTHORED]-(Me)" in content
+    receipt = next(json.loads(e.value) for e in at.json if json.loads(e.value).get("code") == "engaged")
+    assert receipt["evidence"][0]["id"] == "@a"
+    assert receipt["evidence"][0]["post"] == "fan-post"
+    assert at.selectbox(key="_account_choice").value == "@a"
+    if peer_username == "a":
+        cli = CliRunner().invoke(app, ["explain", "@a", "--database", str(path), "--json"])
+        assert cli.exit_code == 0, cli.output
+        assert json.loads(cli.output)["id"] == "b"
+        assert json.loads(cli.output)["protection"] == []
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("query, recovery", [
     ("MATCH (a:Account {id:'a'}) SET a.bio='changed'", "realcount bios"),
     ("MATCH (a:Account {id:'a'}) REMOVE a.score", "realcount score"),
     ("MATCH (m:DemoMeta) SET m.schema_version='unsupported'", "supported RealCount synthetic demo"),
 ])
-def test_each_interaction_hides_invalid_audit_results(tmp_path, query, recovery):
+def test_navigation_hides_invalid_audit_results(tmp_path, query, recovery):
     path = small_store(tmp_path / "small.rl", [{"id": "a"}])
     at = dashboard(path)
     change(path, query)
