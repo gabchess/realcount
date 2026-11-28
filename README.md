@@ -8,7 +8,7 @@ Inspect follower signals and supporting observations for 2,000 synthetic account
 
 Use `explain` to see why a follower received a flag or qualified for protection. For a follower in a look-alike group, it also shows the features shared with peers. RealCount cannot remove followers.
 
-`ui` opens a local dashboard with tier percentages and group members. Each account has an evidence view with protection receipts.
+`ui` opens a local dashboard with tier percentages and group members. Each account has an evidence view with protection receipts. In Review, you can select individual followers and simulate a block followed by an unblock.
 
 ## How it uses Relate
 
@@ -185,7 +185,7 @@ Choose a database and a different port with:
 
 That command serves [port 8502](http://127.0.0.1:8502). Ports must be between 1024 and 65535. Quote paths containing spaces using your shell's literal-string syntax.
 
-The server binds to `127.0.0.1` with Streamlit telemetry disabled. Its controls read the selected store without changing it. Validation runs before startup and whenever you change views or selections. Use Reload store to reread and validate the file. Opening already loaded details uses the displayed snapshot without requesting fresh data.
+The server binds to `127.0.0.1` with Streamlit telemetry disabled. You can browse the selected file without changing it. Saving approvals or running a simulation writes history there. To validate the file and clear unsaved choices, choose **Reload store**. Details already on screen use the displayed snapshot.
 
 Overview separates exclusive tiers from overlapping coverage. In Groups, choose any member and open its account evidence. Back to group preserves that selection. The Account view also offers every current follower by exact ID, including duplicate usernames.
 
@@ -227,6 +227,46 @@ python scripts/make_demo.py --database data/another-example.rl
 ```
 
 Use the executable paths above if the virtual environment is not activated. Different seeds require a new destination or `--rebuild`. Generation and scoring refuse arbitrary databases or mixed provenance. Any path inside `data/live` is also refused. Replacement is staged in the destination directory before the final file move. Close other database clients before rebuilding or scoring.
+
+### Review and simulate
+
+Close other database clients before making a fresh working copy. From the repository root in PowerShell, use an unused filename for the copy.
+
+```powershell
+$reviewStore = Join-Path (Get-Location) 'data/review-example.rl'
+[System.IO.File]::Copy((Resolve-Path 'data/realcount-demo.rl').Path, $reviewStore)
+$plan = .\.venv\Scripts\realcount.exe plan --database $reviewStore --max 3 | ConvertFrom-Json
+$plan.accounts | Format-Table id, tier, activity, eligible, status
+```
+
+The first page of the bundled demo includes `synthetic-0001`. Inspect its evidence with `explain`. If you choose that account for simulation, pass its exact ID to `approve`.
+
+```powershell
+.\.venv\Scripts\realcount.exe explain synthetic-0001 --database $reviewStore
+.\.venv\Scripts\realcount.exe approve synthetic-0001 --review-token $plan.review_token --database $reviewStore
+.\.venv\Scripts\realcount.exe execute --dry-run --database $reviewStore
+.\.venv\Scripts\realcount.exe plan --database $reviewStore --max 3
+```
+
+`plan` opens the store read-only and shows up to 25 accounts by default. Use a positive `--max` to change the page size or `--offset` to skip preceding rows.
+
+Eligible accounts appear first. Alongside dormant and low-signal accounts, the plan includes members of look-alike groups. Ordinary below-threshold accounts stay off the list. At the end you can inspect protection receipts, including mutual follows and independent annotations. Any protection rules out simulation even when a follower has flags.
+
+Pass one or more exact IDs from the same page to `approve`. The token identifies the owner, file, evidence and queue you reviewed. If any of them changes, run `plan` again. Saving a fresh selection retires pending approvals based on earlier evidence. You can still inspect those decisions in the history.
+
+`execute` simulates the approved queue in one transaction by default and reports zero real removals. A repeat run skips completed actions. The command rejects `--confirm` and `--live` because this build never signs in to X or writes to it. Simulations have no pacing or daily limit. Page size controls only how many accounts you see.
+
+Open the same file in the dashboard with this command.
+
+```powershell
+.\.venv\Scripts\realcount.exe ui --database $reviewStore
+```
+
+Choose Review and check each account you intend to simulate. Read the selected IDs, then choose **Approve selected IDs for simulation**. **Simulate approved queue** records both steps locally. Choosing a group or opening an account grants no approval.
+
+Each user `Decision` stores its timestamp, owner, target ID and evidence digest. Follow `APPROVES` to its two `Action` nodes of kind `soft_block`. From either action, `TARGETS` reaches the account you selected. Both steps start as `approved`. Running the simulation timestamps the `simulated_block` and `simulated_unblock` steps without changing the original follow edges. Approval covers only this simulation.
+
+For a short list, use **Remove this follower** on the X website. The account can follow you again. Blocking removes both follow directions and unblocking does not restore them. Blocked accounts can still see public posts. Muting changes what you see and leaves the follows intact. [Remove a follower](https://help.x.com/en/using-x/following-faqs), [block endpoint](https://docs.x.com/x-api/users/block-user), [blocking and unblocking](https://help.x.com/en/using-x/blocking-and-unblocking-accounts), [muting accounts](https://help.x.com/en/using-x/x-mute).
 
 ### Optional CLI inspection
 

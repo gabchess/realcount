@@ -1,11 +1,13 @@
-"""Native, read-only views of a verified local synthetic audit."""
+"""Inspect a verified synthetic audit and simulate explicitly approved actions."""
 
+import hashlib
 import json
 from pathlib import Path
 import sys
 
 import streamlit as st
 
+from realcount import graph
 from realcount.dashboard import pair_dot, read_audit
 from realcount.report import TIERS
 from realcount.signals import BY_CODE
@@ -233,50 +235,164 @@ def _account(audit):
             st.text(limit)
 
 
+def _clear_review():
+    st.session_state.review_epoch = st.session_state.get("review_epoch", 0) + 1
+    st.session_state.pop("review_cache", None)
+
+
+def _review_offset(offset):
+    st.session_state.review_offset = offset
+    _clear_review()
+
+
+def _load_review(path):
+    offset = st.session_state.get("review_offset", 0)
+    file = path.stat()
+    signature = (str(path.resolve()), file.st_dev, file.st_ino, hashlib.sha256(path.read_bytes()).digest(), offset)
+    cached = st.session_state.get("review_cache")
+    if cached is None or cached[0] != signature:
+        if cached is not None:
+            _clear_review()
+        page = graph.plan_review(path, limit=25, offset=offset)
+        if offset and not page["accounts"]:
+            _review_offset(0)
+            return _load_review(path)
+        st.session_state.review_cache = (signature, page)
+    return st.session_state.review_cache[1]
+
+
+def _review(path, page):
+    st.header("Review for simulation")
+    st.text(f"Local store: {path}")
+    st.caption("Each checkbox selects one account. Before saving, review the IDs under Selected account IDs. "
+               "Approval applies only to this offline simulation.")
+    if message := st.session_state.pop("review_message", None):
+        st.success(message)
+    st.text(f"{page['protected']} protected followers excluded. Protection takes precedence over every flag.")
+    offset = st.session_state.get("review_offset", 0)
+    token = page["review_token"]
+    key = f"{st.session_state.get('review_epoch', 0)}:{token}"
+    previous, following = st.columns(2)
+    previous.button("Previous review page", disabled=offset == 0, on_click=_review_offset,
+                    args=(max(0, offset - 25),))
+    following.button("Next review page", disabled=offset + 25 >= page["total"],
+                     on_click=_review_offset, args=(offset + 25,))
+    if page["accounts"]:
+        st.caption(f"Showing {offset + 1} to {offset + len(page['accounts'])} of {page['total']}.")
+    else:
+        st.info("No accounts meet the review criteria.")
+    picks = []
+    for index, row in enumerate(page["accounts"]):
+        st.text(f"{row['id']} | {display(row['username'])} | {TIERS[row['tier']]}")
+        st.text(f"Activity: {row['activity']} | Profile score: {row['score']}")
+        st.text(f"Simulation: {row['status']}")
+        if row["flags"]:
+            st.text("Observed signals: " + ", ".join(BY_CODE[f["code"]].label for f in row["flags"]))
+        for proof in row["protection"]:
+            st.text("Protection: " + display(proof["rule"].get("code", proof["rule"])))
+            with st.expander("Protection receipt"):
+                st.json(proof, expanded=False)
+        if st.checkbox("Select for simulation", key=f"pick:{key}:{index}",
+                       disabled=not row["eligible"] or row["status"] != "unselected"):
+            picks.append(row["id"])
+    st.subheader("Selected account IDs")
+    st.text(json.dumps(picks, ensure_ascii=False))
+    if page["stale_pending"]:
+        renewal = "approval needs" if page["stale_pending"] == 1 else "approvals need"
+        st.warning(f"{page['stale_pending']} {renewal} renewal because the evidence changed. "
+                   "Review the current evidence and save a fresh selection before simulation. "
+                   "Saving supersedes the older stale approvals.")
+    save = st.button("Approve selected IDs for simulation", key="save:" + key, disabled=not picks)
+    st.subheader("Simulation queue")
+    current_approvals = page["pending"] - page["stale_pending"]
+    account_label = "account" if current_approvals == 1 else "accounts"
+    st.text(f"{current_approvals} {account_label} approved. Real removals: 0.")
+    execute = st.button("Simulate approved queue", key="execute:" + key,
+                        disabled=not page["pending"] or bool(page["stale_pending"]))
+    if save or execute:
+        try:
+            if save:
+                graph.approve_review(path, picks, token)
+                message = f"Saved {len(picks)} account approvals for simulation."
+            else:
+                run = graph.execute_review(path, review_token=token)
+                message = f"Simulated block and unblock for {run['simulated']} accounts. Real removals: 0."
+        except (graph.DemoStoreError, OSError) as exc:
+            st.error("The queue could not be updated. Reload the store and review the accounts again.")
+            st.text(str(exc))
+            _clear_review()
+        else:
+            _clear_review()
+            st.session_state.review_message = message
+            st.rerun()
+    if page["history"]:
+        with st.expander("Recent decisions and simulated steps"):
+            st.caption("Showing the latest 25 decisions. The store retains the full history.")
+            st.json(page["history"][-25:], expanded=False)
+    with st.expander("Removal options"):
+        st.write("For a short list, use Remove this follower on X's website. The account can follow you again.")
+        st.write("When you block someone, both follow directions end. Unblocking does not restore either follow. "
+                 "Your public posts remain visible to blocked accounts.")
+        st.write("Muting changes what you see and leaves both follow directions intact.")
+        st.markdown("[Remove a follower](https://help.x.com/en/using-x/following-faqs) · "
+                    "[Block endpoint](https://docs.x.com/x-api/users/block-user) · "
+                    "[Block and unblock](https://help.x.com/en/using-x/blocking-and-unblocking-accounts) · "
+                    "[Mute](https://help.x.com/en/using-x/x-mute)")
+
+
 def main(path: Path, original_database: str):
     st.set_page_config(page_title="RealCount | Synthetic audit", layout="centered")
     st.title("RealCount")
-    st.button("Reload store", help="Reread and validate the local file. This never refreshes analysis.")
+    st.button("Reload store", on_click=_clear_review, help="Reread the file and clear unsaved choices.")
     with st.expander("Store details"):
         st.text("Original database argument:")
         st.text(original_database)
         st.text("Resolved local file:")
         st.text(str(path))
-        st.caption("Read-only. Changing views or selections checks the store again; Reload store also validates it. "
-                   "Opening loaded details uses the displayed snapshot without requesting fresh data. "
-                   "Reload never generates or refreshes data.")
+        st.caption("Browsing reads the local store. Saving approvals and simulating the queue write local history. "
+                   "Reload validates the file and clears unsaved selections.")
     try:
         with st.spinner("Reading and checking the local audit..."):
-            audit = read_audit(path, st.session_state.get("account_id"))
+            reviewing = st.session_state.get("view") == "Review"
+            if reviewing:
+                page = _load_review(path)
+                summary = page["audit"]
+            else:
+                audit = read_audit(path, st.session_state.get("account_id"))
+                summary = {"provenance": audit.provenance["provenance"], "as_of": audit.report["metadata"]["as_of"],
+                           "followers": audit.report["metadata"]["denominator"]}
     except Exception as exc:
+        _clear_review()
         st.error("The audit could not be read. Results are hidden until the store passes validation.")
         st.text(str(exc))
         st.caption("Run recovery commands outside this dashboard. Reuse the original database argument shown above, then reload.")
         st.caption("For an unsupported or unreadable file, restore a supported synthetic store before running realcount ui again.")
         return
     st.badge("Synthetic demo")
-    st.text(f"Provenance: {audit.provenance['provenance']} (verified synthetic store)")
-    st.text(f"Audit reference: {audit.report['metadata']['as_of']}")
-    st.text(f"{audit.report['metadata']['denominator']:,} current followers")
+    st.text(f"Provenance: {summary['provenance']} (verified synthetic store)")
+    st.text(f"Audit reference: {summary['as_of']}")
+    st.text(f"{summary['followers']:,} current followers")
     st.session_state.setdefault("view", "Overview")
-    ids = {a.observation.id for a in audit.accounts}
-    if st.session_state.get("account_id") and st.session_state.account_id not in ids:
+    if not reviewing and st.session_state.get("account_id") and st.session_state.account_id not in {
+            a.observation.id for a in audit.accounts}:
         st.warning("The selected account is absent from the reread store. Choose another current follower.")
         st.session_state.account_id = None
         st.session_state.view = st.session_state.get("origin", "Overview")
-    groups = {r.id for r in audit.clusters.rings} if audit.clusters else set()
-    if st.session_state.get("group_id") and st.session_state.group_id not in groups:
+    if not reviewing and st.session_state.get("group_id") and st.session_state.group_id not in {
+            r.id for r in (audit.clusters.rings if audit.clusters else ())}:
         st.warning("The selected group is absent from the reread store. Choose another group.")
         st.session_state.group_id = None
         st.session_state.view = "Groups"
     st.session_state["_view"] = st.session_state.view
-    view = st.radio("View", ["Overview", "Groups", "Account"], horizontal=True,
+    view = st.radio("View", ["Overview", "Groups", "Account", "Review"], horizontal=True,
                     key="_view", on_change=_remember, args=("_view", "view"))
     st.divider()
     if view == "Overview":
         _overview(audit)
     elif view == "Groups":
         _groups(audit)
+    elif view == "Review":
+        _review(path, page)
     else:
         _account(audit)
 

@@ -137,9 +137,12 @@ def test_demo_records_computed_follower_templates_and_reports_coverage(tmp_path)
 def test_stale_bio_consumers_report_complete_recovery_without_writes(audit, mutation, bio_consumers):
     for args in (("bios",), ("cluster",), ("protect",), ("score",)):
         assert invoke(audit, *args).exit_code == 0
+    review_token = graph.plan_review(audit)["review_token"]
     change(audit, mutation)
     before = audit.read_bytes()
     for args in bio_consumers:
+        if args == ("approve",):
+            args = (*args, "a", "--review-token", review_token)
         result = invoke(audit, *args)
         assert result.exit_code == 1, result.output
         for command in ("bios", "cluster", "protect", "score"):
