@@ -184,8 +184,11 @@ def test_demo_recovers_planted_sets_and_reuses_distinct_followers(tmp_path, monk
     full = json.loads(invoke("report", path, "--json").output)
     assert {k: v["count"] for k,v in full["tiers"].items()} == {
         "protected": 100, "ring": 74, "low_signal": 160, "dormant": 300, "healthy": 1366}
-    for number in range(461, 466):
-        fan = json.loads(invoke("explain", path, f"synthetic-{number:04d}", "--json").output)
+    overlapping = rows(path, "MATCH (m:Me)<-[:FOLLOWS]-(a:Account)-[:ENGAGED]->(:Post)<-[:AUTHORED]-(m) "
+                       "WHERE a.planted_group IS NOT NULL RETURN DISTINCT a.id AS id")
+    assert len(overlapping) == 5
+    for member in overlapping:
+        fan = json.loads(invoke("explain", path, member["id"], "--json").output)
         assert fan["tier"] == "protected" and len(fan["memberships"]) == 1
         assert len(fan["flags"]) == 5 and len(fan["protection"][0]["evidence"]) == 4
     change(path, "MATCH (a:Account {id:'synthetic-0461'}), (m:Me) "

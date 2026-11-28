@@ -74,12 +74,12 @@ Every flag gives a reason to inspect. No score grants permission to remove an ac
 
 | Rule | Qualifying evidence |
 | --- | --- |
-| Engaged | The follower liked, replied to or reposted a `Post` linked to the owner by `AUTHORED`. The engagement has a valid timestamp by the audit date. When a creation timestamp is supplied for the post or follower, it must be valid and at or before the engagement. There is no recency cutoff. |
+| Engaged | The follower liked, replied to or reposted a `Post` linked to the owner by `AUTHORED`. The event time must be a timezone-aware ISO datetime string at or before the audit time. If the post or follower has a creation timestamp, it must meet the same format and precede or equal the event time. There is no recency cutoff. |
 | Mutual | The owner has a reverse `FOLLOWS` edge to the current follower. |
 | Verified | The observed `Account.verified` value is the boolean `true`. |
 | Allowlist | An `Allowlist` node has an `INCLUDES` edge to the follower. |
 
-The `Account.protected` property describes a private profile. Fixture labels do not determine protection. Repeated observations of the same event collapse into one receipt. Distinct event times or posts retain their own receipts.
+The `Account.protected` property describes a private profile. Fixture labels do not determine protection. Repeated observations of the same event collapse into one receipt. Distinct event times or posts retain their own receipts. An engagement with a different target appears under missing or invalid evidence. JSON preserves native Relate values such as dates and points in objects with `$relate` and `value` fields.
 
 In the default demo, `synthetic-0461` has four profile flags and belongs to a 40-member group. Four interactions with the owner's posts put this follower in the Protected tier. An explanation lists every qualifying peer's shared features and reports missing or invalid observations. A missing path means the graph contains no qualifying observation for that rule.
 
@@ -111,7 +111,11 @@ The default graph yields 1,185 qualifying pairs. The largest ring has 40 followe
 
 `report` opens the file read-only and requires a complete saved analysis. It checks current inputs and follower membership, the scoring version and configuration, metadata, account results and every managed flag. A changed input or partial result prompts you to run `score`. Re-scoring clears obsolete managed flags and account fields in one transaction while preserving raw observations and future graph results. A repeat score with unchanged inputs uses a read-only preflight and leaves the file unchanged. A failed transaction rolls back graph changes; Relate can still update file bookkeeping after a writable connection closes.
 
-Refresh an older store in the order shown below. A store without group analysis shows groups as uncomputed. The score and both read commands check the source paths and managed outputs against `ProtectionMeta` and, when present, `ClusterMeta`. After changing group inputs run `cluster`, then `score`. After changing protection inputs run `protect`, then `score`. A failed refresh rolls back. If another record references an obsolete rule or ring, the refresh preserves that reference and reports the conflict.
+Refresh an older store in the order shown below. A store without group analysis shows groups as uncomputed. The score and both read commands check source paths and managed outputs against `ProtectionMeta` and, when present, `ClusterMeta`.
+
+When followers join or leave, run `cluster`, then `protect`, then `score` on the same database. Use this sequence for any edit that affects both groups and protection. If only shared features changed, run `cluster` and `score`. If only protection inputs changed, run `protect` and `score`.
+
+Each command commits its own transaction. A failure rolls back that command's writes. Earlier commits still apply. An external reference to an obsolete record can block its replacement. The error identifies the conflict so you can preserve the reference.
 
 ### Tools and AI use
 

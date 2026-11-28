@@ -1,11 +1,11 @@
 """Pure, deterministic observations and heuristic scores. No fixture labels or I/O."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-import hashlib
-import json
 import re
 from typing import Literal, Mapping
+
+from .values import digest
 
 SCORING_VERSION = "follower-tiers-v2"
 MANAGED_BY = "realcount.signals"
@@ -78,14 +78,6 @@ class ScoredAccount:
     dimensions: tuple[str, ...]
     tier: Tier
     activity: Literal["known", "unknown"]
-
-
-def canonical(value: object) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-
-
-def digest(value: object) -> str:
-    return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
 
 
 def timestamp(value: object) -> datetime | None:
@@ -169,5 +161,5 @@ def score_account(account: Observation, as_of: datetime) -> ScoredAccount:
 def analysis_metadata(accounts: tuple[ScoredAccount, ...], reference_time: str) -> dict[str, object]:
     return {"id": MANAGED_BY, "managed_by": MANAGED_BY, "version": SCORING_VERSION,
             "as_of": reference_time, "threshold": THRESHOLD, "min_dimensions": MIN_DIMENSIONS,
-            "denominator": len(accounts), "input_digest": digest([asdict(a.observation) for a in accounts]),
-            "result_digest": digest([asdict(a) for a in accounts])}
+            "denominator": len(accounts), "input_digest": digest([a.observation for a in accounts]),
+            "result_digest": digest(accounts)}

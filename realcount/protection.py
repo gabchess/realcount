@@ -4,10 +4,11 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 
-from .signals import canonical, digest, timestamp
+from .signals import timestamp
+from .values import canonical, digest
 
 OWNER = "realcount.protection"
-VERSION = "graph-protection-v1"
+VERSION = "graph-protection-v2"
 RULES = {
     "engaged": "Observed engagement with an owner's post",
     "mutual": "Owner follows this follower",
@@ -24,6 +25,8 @@ class Protection:
 
 
 def _event_issue(row: dict, as_of: datetime) -> str | None:
+    if "Post" not in row["target_labels"]:
+        return "ENGAGED target must have the Post label."
     if not row["owner_authored"]:
         return "No AUTHORED path from the owner to this Post."
     if row["kind"] not in ("like", "reply", "repost"):

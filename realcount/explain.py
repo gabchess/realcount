@@ -5,7 +5,8 @@ import json
 
 from . import protection, rings
 from .report import LIMITS, TIERS
-from .signals import ScoredAccount, as_of_time, canonical, metric, timestamp
+from .signals import ScoredAccount, as_of_time, metric, timestamp
+from .values import canonical, display
 
 
 def _missing(observed: dict, as_of, codes: set) -> list[dict]:
@@ -37,7 +38,7 @@ def _missing(observed: dict, as_of, codes: set) -> list[dict]:
 
 def build_explanation(account: ScoredAccount, current: dict, scoring: dict, clusters: rings.Analysis | None,
                       view: protection.Protection, extra_flags: list[dict]) -> dict:
-    observed = {**asdict(account.observation), **current}
+    observed = {**vars(account.observation), **current}
     del observed["protection"], observed["memberships"]
     identity = account.observation.id
     reasons = []
@@ -67,25 +68,25 @@ def build_explanation(account: ScoredAccount, current: dict, scoring: dict, clus
 
 
 def render_explanation(result: dict) -> str:
-    display = result["username"] or result["id"]
-    lines = [f"@{display} ({result['id']}) as of {result['as_of']}", f"Tier: {TIERS[result['tier']]}",
+    handle = display(result["username"] or result["id"])
+    lines = [f"@{handle} ({result['id']}) as of {result['as_of']}", f"Tier: {TIERS[result['tier']]}",
              f"Profile score: {result['score']}. Activity: {result['activity']}.",
              "Tier precedence: " + " > ".join(result["precedence"]),
              f"Observations: {canonical(result['observations'])}", "Protection:"]
     for reason in result["protection"]:
         code = reason["code"]
-        lines.append(f"  PROTECTED_BY {code} ({reason['source']})")
+        lines.append(f"  PROTECTED_BY {display(code)} ({reason['source']})")
         evidence = reason["evidence"]
         if reason["source"] == "external":
             lines.append(f"    Target: {canonical(reason['target'])}. Edge: {canonical(evidence)}")
             continue
         for item in evidence:
             if code == "engaged":
-                detail = f"{item['kind']} on post {item['post']} at {item['at']}, authored by {item['owner']}"
+                detail = f"{item['kind']} on post {display(item['post'])} at {item['at']}, authored by {item['owner']}"
             elif code == "mutual":
                 detail = f"{item['owner']} follows {item['account']} back"
             elif code == "allowlist":
-                detail = f"list {item['allowlist']} includes {item['id']}"
+                detail = f"list {display(item['allowlist'])} includes {item['id']}"
             else:
                 detail = "verified = true"
             lines.append(f"    {detail}. Path: {item['path']}")
@@ -93,7 +94,7 @@ def render_explanation(result: dict) -> str:
         lines.append("  No qualifying protection observed.")
     lines.append("Flags:")
     for flag in result["flags"]:
-        lines.append(f"  FLAGGED {flag['code']} (weight {flag['weight']}): {canonical(flag['evidence'])}")
+        lines.append(f"  FLAGGED {display(flag['code'])} (weight {display(flag['weight'])}): {canonical(flag['evidence'])}")
     if not result["flags"]:
         lines.append("  No observed flags.")
     lines.append(f"Look-alike groups: {result['groups_status']}.")

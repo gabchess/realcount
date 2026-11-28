@@ -15,7 +15,8 @@ import relate  # noqa: E402
 from . import protection, rings
 from .demo_data import DEFAULT_SEED, SOURCE, SCHEMA_VERSION, DemoData, make_demo
 from .signals import (MANAGED_BY, SCORING_VERSION, SIGNALS, Observation, ScoredAccount,
-                      analysis_metadata, as_of_time, canonical, digest, score_account)
+                      analysis_metadata, as_of_time, score_account)
+from .values import canonical, digest
 
 DEFAULT_DATABASE = Path("data/realcount-demo.rl")
 
@@ -297,7 +298,7 @@ def _analysis_inputs(db: Any, metadata: dict[str, Any], clusters: rings.Analysis
 def _account_analysis(account: ScoredAccount) -> dict[str, object]:
     return {"score": account.score, "tier": account.tier, "analysis_owner": MANAGED_BY,
             "analysis_version": SCORING_VERSION, "activity_status": account.activity,
-            "analysis_input_digest": digest(asdict(account.observation)),
+            "analysis_input_digest": digest(account.observation),
             "analysis_dimensions": canonical(account.dimensions)}
 
 
@@ -319,11 +320,11 @@ def _analysis_meta(accounts: tuple[ScoredAccount, ...], reference_time: str) -> 
 
 def _check_analysis(db: Any, accounts: tuple[ScoredAccount, ...], expected: dict[str, object]) -> None:
     """Validate persisted results as well as inputs; a digest alone cannot catch partial writes."""
-    stale = "Analysis missing, incomplete or stale. Run realcount score --database <path> first."
+    stale = "Stored score records differ from the current analysis."
     params = {"owner": MANAGED_BY}
-    metadata = [dict(r["metadata"]) for r in db.execute(
+    metadata = [{key: r["metadata"].get(key) for key in expected} for r in db.execute(
         "MATCH (m:AnalysisMeta {managed_by:$owner}) RETURN properties(m) AS metadata", params)]
-    if metadata != [expected]:
+    if canonical(metadata) != canonical([expected]):
         raise AnalysisError(stale)
     stored_accounts = [dict(r["account"]) if r["current"] else {} for r in db.execute(
         "MATCH (a:Account {analysis_owner:$owner}) RETURN properties(a) AS account, "
@@ -332,27 +333,75 @@ def _check_analysis(db: Any, accounts: tuple[ScoredAccount, ...], expected: dict
     fields = ("id", "score", "tier", "analysis_owner", "analysis_version", "activity_status",
               "analysis_input_digest", "analysis_dimensions")
     actual_accounts = [{key: a.get(key) for key in fields} for a in stored_accounts]
-    signals = [dict(r["signal"]) for r in db.execute(
+    definitions = _signal_rows()
+    signals = [{key: r["signal"].get(key) for key in definitions[0]} for r in db.execute(
         "MATCH (s:Signal {managed_by:$owner}) RETURN properties(s) AS signal", params)]
     flags = [dict(r) for r in db.execute(
         "MATCH (a)-[f:FLAGGED {managed_by:$owner}]->(s) "
         "RETURN CASE WHEN a:Account AND EXISTS { MATCH (a)-[:FOLLOWS]->(:Me) } THEN a.id END AS id, "
         "CASE WHEN s:Signal AND s.managed_by=$owner THEN s.code END AS code, properties(f) AS properties", params)]
-    for actual, wanted in ((actual_accounts, expected_accounts), (signals, _signal_rows()),
+    for actual, wanted in ((actual_accounts, expected_accounts), (signals, definitions),
                            (flags, _flag_rows(accounts))):
         if sorted(map(canonical, actual)) != sorted(map(canonical, wanted)):
             raise AnalysisError(stale)
 
 
+def _obsolete_score_nodes(db: Any, label: str, definitions: list[dict]) -> list[str]:
+    """Keep one physical node per definition, preferring nodes that carry other data."""
+    fields = definitions[0].keys()
+    wanted = {row.get("code") for row in definitions}
+    records = []
+    for row in db.execute(
+        f"MATCH (n:{label} {{managed_by:$owner}}) RETURN properties(n) AS props, labels(n) AS labels, "
+        "elementId(n) AS node, EXISTS { MATCH (n)-[r]-() "
+        "WHERE coalesce(r.managed_by,'') <> $owner OR type(r) <> 'FLAGGED' } AS referenced",
+        {"owner": MANAGED_BY},
+    ):
+        properties = row["props"]
+        extra = sorted(properties.keys() - fields)
+        labels = sorted(set(row["labels"]) - {label})
+        conflicts = []
+        if row["referenced"]:
+            conflicts.append("external reference")
+        if extra:
+            conflicts.append("additional properties " + ", ".join(extra))
+        if labels:
+            conflicts.append("additional labels " + ", ".join(labels))
+        code = properties.get("code") if label == "Signal" else None
+        records.append((row["node"], code, conflicts))
+
+    obsolete = []
+    for node, code, conflicts in sorted(records, key=lambda record: (not record[2], record[0])):
+        if (isinstance(code, str) or label == "AnalysisMeta") and code in wanted:
+            wanted.remove(code)
+        elif conflicts:
+            detail = ", ".join(conflicts)
+            raise DemoStoreError(f"Cannot retire {label} {code!r} ({node}): {detail}. "
+                                 "Move its independent data or links to a record you want to keep before scoring.")
+        else:
+            obsolete.append(node)
+    return obsolete
+
+
 def _persist_analysis(db: Any, accounts: tuple[ScoredAccount, ...], metadata: dict[str, object]) -> None:
     """Replace only this scorer's derived fields and edges, within the caller's transaction."""
     params = {"owner": MANAGED_BY}
+    definitions = _signal_rows()
+    obsolete = _obsolete_score_nodes(db, "Signal", definitions)
+    obsolete.extend(_obsolete_score_nodes(db, "AnalysisMeta", [metadata]))
+    for row in db.execute("MATCH ()-[f:FLAGGED {managed_by:$owner}]->() RETURN keys(f) AS fields, "
+                          "elementId(f) AS edge", params):
+        extra = set(row["fields"]) - {"weight", "evidence", "managed_by", "synthetic", "provenance"}
+        if extra:
+            raise DemoStoreError(f"Managed FLAGGED edge {row['edge']} has additional properties: "
+                                 f"{', '.join(sorted(extra))}. Move these properties before scoring.")
     db.execute("MATCH ()-[f:FLAGGED {managed_by:$owner}]->() DELETE f", params)
+    db.execute("MATCH (n) WHERE elementId(n) IN $obsolete DELETE n", {"obsolete": obsolete})
     db.execute("MATCH (a:Account {analysis_owner:$owner}) "
                "REMOVE a.score, a.tier, a.analysis_owner, a.analysis_version, "
                "a.activity_status, a.analysis_input_digest, a.analysis_dimensions", params)
     db.execute("UNWIND $rows AS row MERGE (s:Signal {managed_by:$owner, code:row.code}) "
-               "SET s = row", {**params, "rows": _signal_rows()})
+               "SET s += row", {**params, "rows": definitions})
     db.execute("UNWIND $rows AS row MATCH (a:Account {id:row.id}) "
                "WHERE EXISTS { MATCH (a)-[:FOLLOWS]->(:Me) } SET a += row.properties", {
         "rows": [{"id": a.observation.id, "properties": _account_analysis(a)} for a in accounts]})
@@ -360,14 +409,14 @@ def _persist_analysis(db: Any, accounts: tuple[ScoredAccount, ...], metadata: di
                "(s:Signal {managed_by:$owner, code:row.code}) "
                "WHERE EXISTS { MATCH (a)-[:FOLLOWS]->(:Me) } "
                "CREATE (a)-[f:FLAGGED]->(s) SET f = row.properties", {**params, "rows": _flag_rows(accounts)})
-    db.execute("MERGE (m:AnalysisMeta {managed_by:$owner}) SET m = $metadata", {**params, "metadata": metadata})
+    db.execute("MERGE (m:AnalysisMeta {managed_by:$owner}) SET m += $metadata", {**params, "metadata": metadata})
 
 
 def score_store(path: Path = DEFAULT_DATABASE) -> dict[str, object]:
     """Score the current followers of an identified all-synthetic demo, atomically."""
     destination = _destination(path)
     if not destination.is_file():
-        raise DemoStoreError(f"Database does not exist: {path}. Run realcount demo first.")
+        raise DemoStoreError(f'Database does not exist: {path}. Run realcount demo --database "{path}" first.')
     try:
         _, metadata = read_analysis(destination)
         return {"action": "unchanged", **metadata}
@@ -406,7 +455,7 @@ def _score_transaction(path: Path) -> dict[str, object]:
 def read_analysis(path: Path = DEFAULT_DATABASE) -> tuple[tuple[ScoredAccount, ...], dict[str, object]]:
     """Open read-only, verify freshness and completeness, then expose the persisted analysis."""
     if not path.is_file():
-        raise DemoStoreError(f"Database does not exist: {path}. Run realcount demo first.")
+        raise DemoStoreError(f'Database does not exist: {path}. Run realcount demo --database "{path}" first.')
     with _connect(path) as db:
         meta = _metadata(db)
         clusters = _read_clusters(db, path, meta)
@@ -556,7 +605,7 @@ def cluster_store(path: Path = DEFAULT_DATABASE) -> dict[str, object]:
     """Preflight read-only, then recheck and replace the owned analysis in a transaction."""
     destination = _destination(path)
     if not destination.is_file():
-        raise DemoStoreError(f"Database does not exist: {path}. Run realcount demo first.")
+        raise DemoStoreError(f'Database does not exist: {path}. Run realcount demo --database "{path}" first.')
     with _connect(destination) as db:
         demo_meta = _metadata(db)
         _, _, meta = _expected_clusters(db, demo_meta)
@@ -588,7 +637,8 @@ def _read_clusters(db: Any, path: Path, demo_meta: dict) -> rings.Analysis | Non
     except DemoStoreError as exc:
         raise PrerequisiteError(f'{exc} Correct the input and run realcount cluster --database "{path}".') from exc
     if not _cluster_current(db, demo_meta, meta):
-        raise PrerequisiteError(f'Group analysis is incomplete or stale. Run realcount cluster --database "{path}", then realcount score.')
+        raise PrerequisiteError(f'Group analysis is incomplete or stale. Run realcount cluster --database "{path}", '
+                                f'then realcount protect --database "{path}", then realcount score --database "{path}".')
     return analysis
 
 
@@ -596,7 +646,7 @@ def read_report_inputs(path: Path = DEFAULT_DATABASE
                        ) -> tuple[tuple[ScoredAccount, ...], dict[str, object], rings.Analysis | None]:
     """Read and verify both analyses against the same synthetic store."""
     if not path.is_file():
-        raise DemoStoreError(f"Database does not exist: {path}. Run realcount demo first.")
+        raise DemoStoreError(f'Database does not exist: {path}. Run realcount demo --database "{path}" first.')
     with _connect(_destination(path)) as db:
         demo_meta = _metadata(db)
         analysis = _read_clusters(db, path, demo_meta)
@@ -623,9 +673,10 @@ def _protection_inputs(db: Any, demo_meta: dict) -> protection.Protection:
     if any(not isinstance(i, str) or not i.strip() for i in ids) or len(ids) != len(set(ids)):
         raise DemoStoreError("Current followers must have unique nonblank string ids.")
     queries = (
-        "MATCH (m:Me)<-[:FOLLOWS]-(a:Account)-[e:ENGAGED]->(p:Post) "
+        "MATCH (m:Me)<-[:FOLLOWS]-(a:Account)-[e:ENGAGED]->(p) "
         "RETURN DISTINCT a.id AS id, m.id AS owner, p.id AS post, elementId(p) AS post_node, "
-        "p.created_at AS post_created_at, a.created_at AS account_created_at, e.kind AS kind, e.at AS at, "
+        "labels(p) AS target_labels, p.created_at AS post_created_at, "
+        "a.created_at AS account_created_at, e.kind AS kind, e.at AS at, "
         "EXISTS { MATCH (m)-[:AUTHORED]->(p) } AS owner_authored",
         "MATCH (m:Me)-[:FOLLOWS]->(a:Account)-[:FOLLOWS]->(m) RETURN DISTINCT a.id AS id, m.id AS owner",
         "MATCH (:Me)<-[:FOLLOWS]-(a:Account)<-[:INCLUDES]-(l:Allowlist) RETURN DISTINCT "
@@ -724,7 +775,7 @@ def _persist_protection(db: Any, output: dict, meta: dict) -> None:
 def protect_store(path: Path = DEFAULT_DATABASE) -> dict:
     destination = _destination(path)
     if not destination.is_file():
-        raise DemoStoreError(f"Database does not exist: {path}. Run realcount demo first.")
+        raise DemoStoreError(f'Database does not exist: {path}. Run realcount demo --database "{path}" first.')
     with _connect(destination) as db:
         demo_meta = _metadata(db)
         _, _, meta = _expected_protection(db, demo_meta)
@@ -752,7 +803,7 @@ def explain_account(path: Path, identity: str) -> dict:
     from .explain import build_explanation
 
     if not path.is_file():
-        raise DemoStoreError(f"Database does not exist: {path}. Run realcount demo first.")
+        raise DemoStoreError(f'Database does not exist: {path}. Run realcount demo --database "{path}" first.')
     with _connect(_destination(path)) as db:
         meta = _metadata(db)
         _check_me(db)

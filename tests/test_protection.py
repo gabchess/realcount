@@ -1,4 +1,6 @@
 import json
+from pathlib import Path
+import re
 
 import pytest
 from typer.testing import CliRunner
@@ -44,7 +46,6 @@ def audit(tmp_path):
 
 def test_four_graph_rules_protect_one_member_and_preserve_all_flags(audit):
     output(audit, "cluster")
-    # The old scorer ignores graph protection and group membership.
     run(audit, "protect")
     output(audit, "score")
     report = output(audit, "report", "--json")
@@ -202,3 +203,104 @@ def test_unique_owner_and_boolean_badge_required(audit):
     change(audit, "CREATE (other:Me {id:'second'}) SET other += $tag")
     for command in (["protect"], ["score"], ["explain", "a"]):
         assert "exactly one" in run(audit, *command).output
+
+
+def test_native_observations_round_trip_without_qualifying_as_strings(audit):
+    change(audit, "MATCH (a:Account {id:'a'})-[e:ENGAGED]->() "
+           "SET a.username=date('2026-01-01'), e.at=datetime('2026-11-28T11:00:00Z'), "
+           "a.bio=[time('01:02:03Z'),time('02:03:04Z')],a.following=duration('P1M2DT3S'),"
+           "a.followers=point({x:1,y:2}),a.posts=vector([1,2],2,FLOAT32),"
+           "a.last_post_at=datetime('2026-01-01T01:02:03.123456789Z'),a.default_avatar=toFloat('NaN')")
+    output(audit, "protect")
+    output(audit, "score")
+    before = audit.read_bytes()
+    account = output(audit, "explain", "a", "--json")
+    assert account["username"] == {"$relate": "date", "value": "2026-01-01"}
+    values = account["observations"]
+    assert [v["value"] for v in values["bio"]] == ["01:02:03+00:00", "02:03:04+00:00"]
+    assert values["following"] == {"$relate":"duration", "value":{"months":1,"days":2,"seconds":3,"nanoseconds":0}}
+    assert values["followers"] == {"$relate":"point", "value":{"srid":7203,"x":1.0,"y":2.0,"z":None}}
+    assert values["posts"] == {"$relate":"vector", "value":{"coordinate_type":"FLOAT32","values":[1.0,2.0]}}
+    assert values["last_post_at"]["value"].endswith(".123456789Z")
+    assert values["default_avatar"] == {"$relate":"float", "value":"nan"}
+    assert "engaged" not in {p["code"] for p in account["protection"]}
+    event = next(m for m in account["missing_evidence"] if m["field"] == "ENGAGED")
+    assert event["observed"]["at"] == {"$relate": "datetime", "value": "2026-11-28T11:00:00+00:00"}
+    assert '"$relate":"datetime"' in run(audit, "explain", "a").output
+    assert output(audit, "report", "--json")["tiers"]["protected"]["examples"][0]["username"] == account["username"]
+    assert run(audit, "report").exit_code == 0
+    assert output(audit, "score")["action"] == "unchanged"
+    assert audit.read_bytes() == before
+
+
+def test_native_profile_value_alone_can_be_scored_and_explained(audit):
+    change(audit, "MATCH (a:Account {id:'b'}) SET a.username=date('2026-01-01')")
+    output(audit, "protect")
+    output(audit, "score")
+    assert output(audit, "explain", "b", "--json")["username"] == {"$relate":"date", "value":"2026-01-01"}
+
+
+def test_wrong_engagement_target_exposes_rejected_observation_and_invalidates_reads(audit):
+    change(audit, "MATCH (a:Account {id:'b'}),(v:Avatar),(m:Me) "
+           "CREATE (m)-[w:AUTHORED]->(v),(a)-[e:ENGAGED]->(v) "
+           "SET w=$tag,e=$tag,e.kind='invalid-kind-observed',e.at='2026-11-28T11:00:00Z'")
+    output(audit, "protect")
+    output(audit, "score")
+    account = output(audit, "explain", "b", "--json")
+    assert not account["protection"]
+    issue = next(m for m in account["missing_evidence"] if m["field"] == "ENGAGED")
+    assert "Post" in issue["reason"]
+    assert issue["observed"]["target_labels"] == ["Avatar"]
+    assert issue["observed"]["post_node"] and issue["observed"]["kind"] == "invalid-kind-observed"
+    change(audit, "MATCH ()-[e:ENGAGED]->(:Avatar) SET e.kind='like'")
+    for args in (("report",), ("score",), ("explain","b")):
+        result = run(audit, *args)
+        assert result.exit_code == 1 and "realcount protect" in result.output
+    output(audit, "protect")
+    output(audit, "score")
+    assert not output(audit, "explain", "b", "--json")["protection"]
+
+
+def test_score_reconciles_duplicate_and_obsolete_records_preserving_annotations(audit):
+    output(audit, "protect")
+    output(audit, "score")
+    change(audit, "MATCH (s:Signal {code:'ring_member'}),(m:AnalysisMeta) "
+           "SET s.note='keep',m.note='keep' CREATE (copy:Signal),(old:Signal),(extra:AnalysisMeta) "
+           "SET copy=$tag,copy.managed_by=s.managed_by,copy.code=s.code,"
+           "old=$tag,old.managed_by=s.managed_by,old.code='retired',extra=$tag,extra.managed_by=m.managed_by")
+    assert output(audit, "score")["action"] == "scored"
+    with graph._connect(audit) as db:
+        assert db.execute("MATCH (s:Signal {code:'ring_member'}) RETURN s.note AS note").single()["note"] == "keep"
+        assert db.execute("MATCH (m:AnalysisMeta) RETURN m.note AS note").single()["note"] == "keep"
+        assert db.execute("MATCH (s:Signal {code:'retired'}) RETURN count(s) AS n").single()["n"] == 0
+    before = audit.read_bytes()
+    assert output(audit, "score")["action"] == "unchanged"
+    assert audit.read_bytes() == before
+
+
+def test_score_refuses_to_discard_external_reference(audit):
+    output(audit, "protect")
+    output(audit, "score")
+    change(audit, "CREATE (s:Signal {code:'retired',managed_by:'realcount.signals'}), (d:Decision) "
+           "SET s += $tag,d=$tag CREATE (d)-[r:TARGETS]->(s) SET r=$tag")
+    result = run(audit, "score")
+    assert result.exit_code == 1 and "external reference" in result.output
+    assert "retired" in result.output
+    with graph._connect(audit) as db:
+        assert db.execute("MATCH (:Decision)-[:TARGETS]->(:Signal {code:'retired'}) RETURN count(*) AS n").single()["n"] == 1
+
+
+def test_follow_departure_recovery_commands_target_the_selected_store(audit):
+    bundled = Path(graph.DEFAULT_DATABASE).resolve()
+    before = bundled.read_bytes()
+    for command in ("cluster", "protect", "score"):
+        output(audit, command)
+    change(audit, "MATCH (:Account {id:'a'})-[f:FOLLOWS]->(:Me) DELETE f")
+    stale = run(audit, "report")
+    assert stale.exit_code == 1
+    steps = re.findall(r'realcount (\w+) --database "([^"]+)"', stale.output)
+    assert steps == [(command, str(audit)) for command in ("cluster", "protect", "score")]
+    for command, path in steps:
+        output(Path(path), command)
+    assert output(audit, "report", "--json")["metadata"]["denominator"] == 4
+    assert bundled.read_bytes() == before

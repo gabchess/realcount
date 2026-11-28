@@ -12,6 +12,7 @@ from .graph import (DEFAULT_DATABASE, DemoStoreError, build_demo, cluster_store,
                     protect_store, explain_account, read_report_inputs, score_store)
 from .explain import render_explanation
 from .report import build_report, render_text
+from .values import json_value
 
 app = typer.Typer(no_args_is_help=True, help="Build, score and inspect a synthetic follower graph.")
 
@@ -45,7 +46,7 @@ def inspect_command(
 ) -> None:
     """Print fixture counts and graph relationships from a read-only connection."""
     try:
-        typer.echo(json.dumps(inspect_store(database), indent=2, sort_keys=True))
+        typer.echo(json.dumps(json_value(inspect_store(database)), indent=2, sort_keys=True))
     except (DemoStoreError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
@@ -104,7 +105,7 @@ def explain(
     """Show why a follower received its tier, including missing observations."""
     try:
         result = explain_account(database, identity)
-        typer.echo(json.dumps(result, indent=2, sort_keys=True) if json_output else render_explanation(result))
+        typer.echo(json.dumps(json_value(result), indent=2, sort_keys=True) if json_output else render_explanation(result))
     except (DemoStoreError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
@@ -118,7 +119,7 @@ def report(
     """Read verified persisted analysis; refuse stale or incomplete scores."""
     try:
         result = build_report(*read_report_inputs(database))
-        typer.echo(json.dumps(result, indent=2, sort_keys=True) if json_output else render_text(result))
+        typer.echo(json.dumps(json_value(result), indent=2, sort_keys=True) if json_output else render_text(result))
     except (DemoStoreError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
