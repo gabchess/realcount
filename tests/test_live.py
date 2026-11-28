@@ -4,12 +4,14 @@ from pathlib import Path
 import re
 import subprocess
 import sysconfig
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from realcount.live import Live, Limits, estimate
-from realcount.x_api import Response, LiveError
+from realcount.x_api import HTTPS, Response, LiveError
+from test_x_api import http_response
 
 
 class Wire:
@@ -238,6 +240,41 @@ def test_incomplete_write_acknowledgement_keeps_cleanup_and_stops_batch(case, me
         dispatch(case)
     assert case.wire.calls == calls
     assert [m for m, _ in writes(case)] == sent
+
+
+@pytest.mark.parametrize(("interrupted", "state", "sent"), [
+    ("POST", "block_unknown", ["POST"]),
+    ("DELETE", "unblock_unknown", ["POST", "DELETE"]),
+    (None, "complete", ["POST", "DELETE", "POST", "DELETE"]),
+])
+def test_framed_http_results_reach_the_owner_journal(case, interrupted, state, sent):
+    case.live().ingest(case.limits)
+    case.select("202", "203")
+    service = case.live()
+    conn = Mock()
+
+    def request(method, path, headers, body):
+        reply = case.wire(method, path, headers, body)
+        if method == interrupted:
+            result = http_response(b"Content-Length: 8\r\n", b"null")
+        else:
+            result = http_response(f"Content-Length: {len(reply.body)}\r\n".encode(), reply.body)
+        conn.getresponse.return_value = result
+
+    conn.request.side_effect = request
+    service.transport = HTTPS(lambda *args, **kwargs: conn)
+    if interrupted:
+        with pytest.raises(LiveError, match="transport failure") as stopped:
+            service.execute(case.limits, confirm=True, prompt=lambda phrase: phrase)
+        assert stopped.value.summary["uncertain"] == stopped.value.summary["unstarted"] == 1
+        assert stopped.value.summary["removed"] == 0
+    else:
+        assert service.execute(case.limits, confirm=True, prompt=lambda phrase: phrase)["removed"] == 2
+    reopened = case.live().status()
+    assert [d["state"] for d in reopened["actions"]] == [state, "approved" if interrupted else "complete"]
+    assert reopened["outcomes"]["cleanup_targets"] == (["202"] if interrupted else [])
+    assert (reopened["cleanup_held_usd"] != "0.000000") == bool(interrupted)
+    assert [method for method, _ in writes(case)] == sent
 
 
 def test_fractional_retry_after_survives_restart_without_an_early_request(case):
@@ -670,9 +707,10 @@ def test_unrecorded_block_response_paces_from_explicit_recovery(case):
     assert case.now >= observed_at + 45
 
 
-@pytest.mark.parametrize(("delay_at", "starts_today"), [("intent", 1), ("response", 0)])
-def test_utc_quota_uses_outbound_day_when_storage_or_response_crosses_midnight(case, monkeypatch,
-                                                                              delay_at, starts_today):
+@pytest.mark.parametrize(("delay_at", "starts_yesterday"), [("intent", 0), ("send", 1), ("response", 1)])
+@pytest.mark.parametrize("old_receipt", [False, True])
+def test_utc_quota_counts_each_possible_dispatch_day_after_restart(case, monkeypatch, delay_at,
+                                                                   starts_yesterday, old_receipt):
     from realcount.graph import LiveJournal
     case.now = 86400 - 0.5
     case.live().ingest(case.limits)
@@ -682,17 +720,31 @@ def test_utc_quota_uses_outbound_day_when_storage_or_response_crosses_midnight(c
     def save(journal, events):
         if delay_at == "intent" and events[0].get("state") == "block_intent":
             case.now += 2
+        for event in events:
+            if old_receipt and "dispatch_not_before" in event:
+                event["dispatched_at"] = event.pop("dispatch_not_before")
         append(journal, events)
 
     monkeypatch.setattr(LiveJournal, "append", save)
-    def reply(method, url, body):
-        if delay_at == "response" and method == "POST":
+    service = case.live()
+    sent = []
+    def slow_connection(method, path, headers, body):
+        if method == "POST":
+            if delay_at == "send":
+                case.now += 2
+            sent.append(case.now)
+        result = case.wire(method, path, headers, body)
+        if method == "POST" and delay_at == "response":
             case.now += 2
-    case.wire.hook = reply
-    assert dispatch(case)["removed"] == 1
+        return result
+    service.transport = slow_connection
+    assert service.execute(case.limits, confirm=True, prompt=lambda phrase: phrase)["removed"] == 1
+    assert sent == [86399.5 if delay_at == "response" else 86401.5]
     status = case.live().status()
-    assert status["starts_today"] == starts_today
+    assert status["starts_today"] == 1
     assert status["next_start"] >= case.now + 45
+    case.now = 86399.5
+    assert case.live().status()["starts_today"] == starts_yesterday
 
 
 def test_legacy_completed_pair_uses_upper_bound_of_rounded_block_receipt(case, monkeypatch):
@@ -704,7 +756,7 @@ def test_legacy_completed_pair_uses_upper_bound_of_rounded_block_receipt(case, m
     def legacy_save(journal, events):
         for e in events:
             if e["kind"] == "Action":
-                for field in ("delay", "block_finished_at", "dispatched_at"):
+                for field in ("delay", "block_finished_at", "dispatched_at", "dispatch_not_before"):
                     e.pop(field, None)
                 e["at"] = int(e["at"])
                 if e["state"] == "block_intent":

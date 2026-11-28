@@ -8,6 +8,9 @@ import re
 from urllib.parse import urlencode
 
 
+MAX_BODY = 4_194_304
+
+
 class LiveError(ValueError):
     """An operator-facing refusal safe to print."""
 
@@ -33,6 +36,40 @@ class Response:
     body: bytes
 
 
+def _chunked_body(stream):
+    # HTTPResponse.read() tolerates EOF in trailers and skips the delimiter after chunk data.
+    # Accept plain chunks with an empty trailer section; other framing is unsupported.
+    body = bytearray()
+    while True:
+        line = stream.readline(128)
+        if not re.fullmatch(rb"[0-9a-fA-F]+\r\n", line):
+            raise XError("Invalid chunk header.")
+        size = int(line, 16)
+        if len(body) + size > MAX_BODY:
+            raise XError("X response exceeds the size limit.")
+        chunk = stream.read(size)
+        if len(chunk) != size or stream.read(2) != b"\r\n":
+            raise XError("Incomplete chunked response.")
+        if size == 0:
+            return bytes(body)
+        body.extend(chunk)
+
+
+def _complete_body(reply):
+    lengths = reply.headers.get_all("Content-Length", [])
+    encodings = reply.headers.get_all("Transfer-Encoding", [])
+    if not reply.headers.defects:
+        if not lengths and [value.lower() for value in encodings] == ["chunked"]:
+            return _chunked_body(reply.fp)
+        if not encodings and len(lengths) == 1 and re.fullmatch(r"[0-9]+", lengths[0]):
+            size = int(lengths[0])
+            if size <= MAX_BODY:
+                body = reply.read(size)
+                if len(body) == size:
+                    return body
+    raise XError("Incomplete or unsupported X response framing.")
+
+
 class HTTPS:
     """One connection, one request. http.client does not follow redirects or retry."""
     def __init__(self, connection=http.client.HTTPSConnection):
@@ -43,9 +80,12 @@ class HTTPS:
         try:
             conn.request(method, path, headers=headers, body=body)
             result = conn.getresponse()
-            # Preserve the status even when the provider's error body is unreadable.
-            raw = result.read(4_194_305) if result.status == 200 else b""
-            return Response(result.status, dict(result.headers.items()), raw)
+            try:
+                # Error status and cooldown take effect without reading the body.
+                raw = _complete_body(result) if result.status == 200 else b""
+                return Response(result.status, dict(result.headers.items()), raw)
+            finally:
+                result.close()
         finally:
             conn.close()
 
@@ -98,7 +138,7 @@ class XClient:
             raise XError(f"X returned HTTP {reply.status}.", reply.status,
                          max(_seconds(headers.get("x-rate-limit-reset")), _http_date(retry)), _seconds(retry))
         try:
-            if len(reply.body) > 4_194_304:
+            if len(reply.body) > MAX_BODY:
                 raise ValueError
             data = json.loads(reply.body, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
             if not isinstance(data, dict) or data.get("errors", []) != []:

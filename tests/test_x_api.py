@@ -1,3 +1,5 @@
+from http.client import HTTPResponse
+from io import BytesIO
 import json
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
@@ -7,11 +9,63 @@ import pytest
 from realcount.x_api import HTTPS, LiveError, Response, XClient, XError
 
 
+def http_response(headers, body, status=200):
+    socket = Mock()
+    socket.makefile.return_value = BytesIO(
+        f"HTTP/1.1 {status} Fixture\r\n".encode() + headers + b"\r\n" + body
+    )
+    reply = HTTPResponse(socket)
+    reply.begin()
+    return reply
+
+
+@pytest.mark.parametrize(("headers", "body"), [
+    (b"Content-Length: 12\r\n", b"sample"),
+    (b"Content-Length: 6\r\nContent-Length: 6\r\n", b"sample"),
+    (b"Content-Length: +6\r\n", b"sample"),
+    (b"Content-Length: 4194305\r\n", b"sample"),
+    (b"", b"sample"),
+    (b"Transfer-Encoding: gzip\r\n", b"sample"),
+    (b"Content-Length: 6\r\nTransfer-Encoding: chunked\r\n", b"6\r\nsample\r\n0\r\n\r\n"),
+    (b"Transfer-Encoding: chunked\r\n", b"6\r\nsample\r\n0\r\n"),
+    (b"Transfer-Encoding: chunked\r\n", b"6\r\nsampleXX0\r\n\r\n"),
+])
+def test_https_requires_unambiguous_complete_framing(headers, body):
+    conn = Mock()
+    conn.getresponse.return_value = http_response(headers, body)
+    with pytest.raises((LiveError, OSError)):
+        HTTPS(lambda *a, **kw: conn)("GET", "/", {}, None)
+    conn.close.assert_called_once()
+
+
+@pytest.mark.parametrize(("headers", "body"), [
+    (b"Content-Length: 6\r\n", b"sample"),
+    (b"Transfer-Encoding: chunked\r\n", b"2\r\nsa\r\n4\r\nmple\r\n0\r\n\r\n"),
+])
+def test_https_returns_complete_message(headers, body):
+    conn = Mock()
+    conn.getresponse.return_value = http_response(headers, body)
+    assert HTTPS(lambda *a, **kw: conn)("GET", "/", {}, None).body == b"sample"
+    conn.close.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_https_preserves_denial_and_cooldown_before_body_read(status):
+    conn = Mock()
+    reply = http_response(b"Content-Length: 100\r\nRetry-After: 60\r\n", b"", status)
+    reply.read = Mock(side_effect=AssertionError("Body read on denial"))
+    conn.getresponse.return_value = reply
+    with pytest.raises(XError) as error:
+        XClient("fixture", HTTPS(lambda *a, **kw: conn)).identity("101")
+    assert (error.value.status, error.value.retry_after) == (status, 60)
+    reply.read.assert_not_called()
+    conn.close.assert_called_once()
+
+
 def test_wire_reads_fixed_origin_and_checks_matching_acknowledgement():
     connection = Mock()
-    response = Mock(status=200, headers={})
-    response.read.return_value = b'{"data":{"blocking":true}}'
-    connection.getresponse.return_value = response
+    body = b'{"data":{"blocking":true}}'
+    connection.getresponse.side_effect = lambda: http_response(f"Content-Length: {len(body)}\r\n".encode(), body)
     factory = Mock(return_value=connection)
     client = XClient("fixture", HTTPS(factory))
     client.change("101", "202", block=True)

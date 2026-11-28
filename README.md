@@ -6,7 +6,7 @@ Inspect follower signals and supporting observations for 2,000 synthetic account
 
 `demo` builds a follower graph offline and scores observed profile fields. `report` shows the share of followers in each tier and gives examples. It counts followers with unknown activity.
 
-Use `explain` to see why a follower received a flag or qualified for protection. For a follower in a look-alike group, it also shows the features shared with peers. The optional live CLI lets an X account owner review exact follower IDs and authorize a paced block followed by an unblock. [Live setup, costs and recovery](docs/live-mode.md)
+Use `explain` to see why a follower received a flag or qualified for protection. For a follower in a look-alike group, it also shows the features shared with peers. The optional live CLI shows exact follower IDs for your X account. You can authorize a paced block followed by an unblock. [Live setup, costs and recovery](docs/live-mode.md)
 
 `ui` opens a local dashboard with tier percentages and group members. Each account has an evidence view with protection receipts. In Review, you can select individual followers and simulate a block followed by an unblock.
 

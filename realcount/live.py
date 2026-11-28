@@ -50,7 +50,7 @@ class View:
         self.pages = []
         self.decisions = {}
         self.allowlisted, self.engaged = set(), set()
-        # Each attempt has an exact dispatch time, or a conservative window if its receipt was lost.
+        # Each attempt occupies every UTC day between its lower and upper timing bounds.
         self.starts = {}
         open_starts = {}
         self.next_start = 0
@@ -64,11 +64,13 @@ class View:
                 if event.get("state") == "block_not_sent":
                     del self.starts[attempt]
                 else:
+                    # Legacy dispatched_at also sampled before the transport call.
+                    before = event.get("dispatch_not_before", event.get("dispatched_at", earliest))
                     # Older Action.at values were rounded down to the second.
-                    finished = max(earliest, event.get("block_finished_at", event["at"] + 1))
-                    sent = event.get("dispatched_at")
-                    self.starts[attempt] = (sent, sent) if sent is not None else (earliest, finished)
-                    self.next_start = max(self.next_start, finished + delay)
+                    after = event.get("block_finished_at", event["at"] + 1)
+                    first, last = min(before, after), max(before, after)
+                    self.starts[attempt] = (first, last)
+                    self.next_start = max(self.next_start, last + delay)
             if kind == "Refresh":
                 self.stage, self.pages = event, []
                 self.allowlisted.update(event["allowlisted"])
@@ -421,22 +423,22 @@ class Live:
             extra = {"at": before_intent, "next_start": before_intent + delay, "delay": delay} if block else {}
             self.action(journal, decision, step + "_intent", attempt, **extra)
             if block:
-                sent = self.clock()
+                before_transport = self.clock()
                 try:
-                    self.check_day(view, sent)
-                    view.ready(sent)
-                    if sent < max(before_intent, view.next_start):
+                    self.check_day(view, before_transport)
+                    view.ready(before_transport)
+                    if before_transport < max(before_intent, view.next_start):
                         raise LiveError("Pacing clock changed before dispatch.")
                 except LiveError:
                     self.action(journal, decision, "block_not_sent", attempt)
                     budget.release(decision["id"])
                     raise
-                timing["dispatched_at"] = sent
+                timing["dispatch_not_before"] = before_transport
             try:
                 writer.change(self.owner, decision["target"], block=block)
             finally:
                 if block:
-                    timing["block_finished_at"] = max(sent, self.clock())
+                    timing["block_finished_at"] = self.clock()
 
         try:
             self.request(budget, limits, cost, dispatch, decision=decision["id"])

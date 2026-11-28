@@ -48,13 +48,13 @@ realcount live status --owner-id $owner
 
 Plan the exact IDs you will approve together, then repeat `--clear-unknown ID` for each. No account starts selected. By default, execute previews the local queue without credentials or network requests. This costs no daily slots.
 
-A snapshot is fresh for one hour from the start of its refresh. If ingest stops partway through, earlier evidence and history remain available, but new starts are suspended. Rerun ingest with the same bounds to continue. Use `--restart` if a cursor expires or pages conflict. Changing the bounds also requires a restart. Once ingest finishes, review the new snapshot and approve your selection again.
+A snapshot is fresh for one hour from the start of its refresh. An interrupted ingest suspends new starts. You can still inspect earlier evidence and action history. Rerun ingest with the same bounds to continue. Use `--restart` if a cursor expires or pages conflict. Changing the bounds also requires a restart. Once ingest finishes, review the new snapshot and approve your selection again.
 
 ## Confirm a removal
 
 Check endpoint-level prices with your app. Published interaction categories do not establish the charges for block and unblock. Enter a conservative upper bound per request for each. Each new start checks both credential identities. It reads the follow relationships in both directions and checks the owner's block list. Reads and writes consume the accepted lifetime ceiling even when a request fails. Subsequent commands share those reservations. Raise the total only when you accept the additional spend.
 
-With the example page limits, each confirmed target can reserve up to $105.02 in fresh reads before the block. This is additional to ingest. Alongside the cost of another unblock, the cleanup allowance reserves two identity checks and up to $5 in block-list reads. A resolved decision releases the unused allowance. If a crash interrupts that bookkeeping, the next owner session that can update the ledger releases it. Request reservations remain charged against the local ceiling regardless of actual settlement.
+With the example page limits, each confirmed target can reserve up to $105.02 in fresh reads before the block. This is additional to ingest. Cleanup covers another unblock. Its allowance includes two identity checks and up to $5 in block-list reads. A resolved decision releases the unused allowance. If a crash interrupts that bookkeeping, the next owner session that can update the ledger releases it. Request reservations remain charged against the local ceiling regardless of actual settlement.
 
 ```powershell
 $block = Read-Host 'Verified block dollar ceiling per request'
@@ -64,7 +64,7 @@ realcount live execute --owner-id $owner @reads --block-usd $block --unblock-usd
 
 Type the exact phrase only if you approve every listed ID. For the fictional selection above it reads `REMOVE 101 1 202`. The adapter reserves the pair and its cleanup allowance before starting.
 
-The daily quota allows 25 starts per UTC day. An uncertain start counts on each day it could have occurred. RealCount chooses a random minimum interval of 30 to 90 seconds between starts, including across invocations. The interval runs from the block response. Provider reads or local storage can make the gap longer. An acknowledged block proceeds directly to unblock. X can change between the final read and write. Avoid simultaneous block-list edits in other clients.
+The daily quota allows 25 starts per UTC day. Each attempt counts once on every UTC day when the block request could have reached X. RealCount chooses a random minimum interval of 30 to 90 seconds between starts, including across invocations. The interval runs from the block response. Provider reads or local storage can make the gap longer. An acknowledged block proceeds directly to unblock. X can change between the final read and write. Avoid simultaneous block-list edits in other clients.
 
 ## Recover an interrupted run
 
@@ -78,7 +78,7 @@ Confirmed execution reports totals for the decisions selected by that invocation
 | `unstarted` | The selected decision has no dispatched or unresolved write. A failure during preflight can leave the whole selection here. |
 | `cleanup_targets` | IDs with outstanding work anywhere in this owner's journal. `cleanup_required` counts them. |
 
-After a process exit, run `realcount live status --owner-id $owner`. Its `outcomes` totals cover all decisions in that owner's history. Inspect the action receipts for an individual target. If the command could not verify the journal, the execution summary returns `results_verified: false` with unknown counts set to `null`. Check today's starts and any provider cooldown before resuming. Outstanding cleanup takes priority over new starts.
+After a process exit, run `realcount live status --owner-id $owner`. Its `outcomes` totals cover all decisions in that owner's history. Inspect the action receipts for an individual target. If journal verification fails, the execution summary sets `results_verified: false` and reports unknown counts as `null`. Check today's starts and any provider cooldown before resuming. Outstanding cleanup takes priority over new starts.
 
 | Status | Next action |
 | --- | --- |
@@ -94,9 +94,9 @@ After a process exit, run `realcount live status --owner-id $owner`. Its `outcom
 realcount live recover $target --owner-id $owner @reads --unblock-usd $unblock --confirm
 ```
 
-The prompt says `OBSERVE` for an uncertain write and `CLEANUP` when recovery can send unblock. A block-list read can show presence but cannot identify who caused a block. Ingest and execute halt immediately on 403 or 429. After the cooldown and any grant repair, use `--resume` on the intended ingest or confirmed execute. Explicit recovery observes the same cooldown. Timeouts and server errors leave a write unresolved. A malformed reply or contradictory unblock flag has the same effect.
+The prompt says `OBSERVE` for an uncertain write and `CLEANUP` when recovery can send unblock. The block list shows whether you currently block the target. It cannot identify who placed the block or link it to an earlier RealCount attempt. Ingest and execute halt immediately on 403 or 429. After the cooldown and any grant repair, use `--resume` on the intended ingest or confirmed execute. Explicit recovery observes the same cooldown. Timeouts and server errors leave a write unresolved. A successful response requires one Content-Length header or plain chunked framing with an empty trailer. Malformed replies leave the write unresolved, including a contradictory unblock flag.
 
-If the process exited before it saved the block response, recovery uses the observation time to set a safe deadline for the next start. Older receipts with whole-second timestamps use the end of the recorded second and the maximum interval. Cleanup itself can proceed during this wait.
+After a crash with no saved block response, recovery sets the next start deadline from the observation time. Older receipts with whole-second timestamps use the end of the recorded second and the maximum interval. Cleanup itself can proceed during this wait.
 
 ## Local storage and test coverage
 
