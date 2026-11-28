@@ -13,6 +13,8 @@ os.environ["DO_NOT_TRACK"] = "1"
 import relate  # noqa: E402
 
 from .demo_data import DEFAULT_SEED, SOURCE, SCHEMA_VERSION, DemoData, make_demo
+from .signals import (MANAGED_BY, SCORING_VERSION, SIGNALS, Observation, ScoredAccount,
+                      analysis_metadata, as_of_time, canonical, digest, score_account)
 
 DEFAULT_DATABASE = Path("data/realcount-demo.rl")
 
@@ -245,3 +247,145 @@ def read_account(path: Path, account_id: str) -> dict[str, Any]:
             "properties(r) AS properties, labels(n) AS target_labels, properties(n) AS target LIMIT 100",
             {"id": account_id})]
         return {"account": dict(row["account"]), "edges": edges}
+
+
+class AnalysisError(DemoStoreError):
+    """Scoring is missing, stale or incomplete; the report must not publish it."""
+
+
+def _analysis_inputs(db: Any, metadata: dict[str, Any]) -> tuple[ScoredAccount, ...]:
+    owners = list(db.execute("MATCH (m:Me) RETURN m.id AS id LIMIT 2"))
+    if len(owners) != 1 or owners[0]["id"] != "synthetic-me":
+        raise DemoStoreError("Scoring requires exactly one identified synthetic Me node.")
+    protections: dict[str, list[str]] = {}
+    for row in db.execute("MATCH (a:Account)-[:FOLLOWS]->(:Me) "
+                          "WITH DISTINCT a MATCH (a)-[:PROTECTED_BY]->(rule) "
+                          "RETURN a.id AS id, properties(rule) AS rule"):
+        protections.setdefault(row["id"], []).append(canonical(dict(row["rule"])))
+    rows = list(db.execute("MATCH (a:Account)-[:FOLLOWS]->(:Me) "
+                           "RETURN DISTINCT elementId(a) AS node_id, properties(a) AS account"))
+    try:
+        as_of = as_of_time(metadata.get("reference_time"))
+        observed = [Observation.from_properties(dict(row["account"]),
+                    tuple(protections.get(row["account"].get("id"), []))) for row in rows]
+    except ValueError as exc:
+        raise DemoStoreError(str(exc)) from exc
+    if len({a.id for a in observed}) != len(observed):
+        raise DemoStoreError("Follower ids must be unique.")
+    return tuple(score_account(a, as_of) for a in sorted(observed, key=lambda a: a.id))
+
+
+def _account_analysis(account: ScoredAccount) -> dict[str, object]:
+    return {"score": account.score, "tier": account.tier, "analysis_owner": MANAGED_BY,
+            "analysis_version": SCORING_VERSION, "activity_status": account.activity,
+            "analysis_input_digest": digest(asdict(account.observation)),
+            "analysis_dimensions": canonical(account.dimensions)}
+
+
+def _signal_rows() -> list[dict[str, object]]:
+    return [{**asdict(signal), "managed_by": MANAGED_BY, "synthetic": True, "provenance": SOURCE}
+            for signal in SIGNALS]
+
+
+def _flag_rows(accounts: tuple[ScoredAccount, ...]) -> list[dict[str, object]]:
+    return [{"id": a.observation.id, "code": f.code, "properties": {
+                "weight": f.weight, "evidence": canonical(f.evidence), "managed_by": MANAGED_BY,
+                "synthetic": True, "provenance": SOURCE}}
+            for a in accounts for f in a.flags]
+
+
+def _analysis_meta(accounts: tuple[ScoredAccount, ...], reference_time: str) -> dict[str, object]:
+    return {**analysis_metadata(accounts, reference_time), "synthetic": True, "provenance": SOURCE}
+
+
+def _check_analysis(db: Any, accounts: tuple[ScoredAccount, ...], expected: dict[str, object]) -> None:
+    """Validate persisted results as well as inputs; a digest alone cannot catch partial writes."""
+    stale = "Analysis missing, incomplete or stale. Run realcount score --database <path> first."
+    params = {"owner": MANAGED_BY}
+    metadata = [dict(r["metadata"]) for r in db.execute(
+        "MATCH (m:AnalysisMeta {managed_by:$owner}) RETURN properties(m) AS metadata", params)]
+    if metadata != [expected]:
+        raise AnalysisError(stale)
+    stored_accounts = [dict(r["account"]) for r in db.execute(
+        "MATCH (a:Account {analysis_owner:$owner}) RETURN properties(a) AS account", params)]
+    expected_accounts = [{"id": a.observation.id, **_account_analysis(a)} for a in accounts]
+    fields = ("id", "score", "tier", "analysis_owner", "analysis_version", "activity_status",
+              "analysis_input_digest", "analysis_dimensions")
+    actual_accounts = [{key: a.get(key) for key in fields} for a in stored_accounts]
+    signals = [dict(r["signal"]) for r in db.execute(
+        "MATCH (s:Signal {managed_by:$owner}) RETURN properties(s) AS signal", params)]
+    flags = [dict(r) for r in db.execute(
+        "MATCH (a)-[f:FLAGGED {managed_by:$owner}]->(s) "
+        "RETURN a.id AS id, s.code AS code, properties(f) AS properties", params)]
+    for actual, wanted in ((actual_accounts, expected_accounts), (signals, _signal_rows()),
+                           (flags, _flag_rows(accounts))):
+        if sorted(map(canonical, actual)) != sorted(map(canonical, wanted)):
+            raise AnalysisError(stale)
+
+
+def _persist_analysis(db: Any, accounts: tuple[ScoredAccount, ...], metadata: dict[str, object]) -> None:
+    """Replace only this scorer's derived fields and edges, within the caller's transaction."""
+    params = {"owner": MANAGED_BY}
+    db.execute("MATCH ()-[f:FLAGGED {managed_by:$owner}]->() DELETE f", params)
+    db.execute("MATCH (a:Account {analysis_owner:$owner}) "
+               "REMOVE a.score, a.tier, a.analysis_owner, a.analysis_version, "
+               "a.activity_status, a.analysis_input_digest, a.analysis_dimensions", params)
+    db.execute("UNWIND $rows AS row MERGE (s:Signal {managed_by:$owner, code:row.code}) "
+               "SET s = row", {**params, "rows": _signal_rows()})
+    db.execute("UNWIND $rows AS row MATCH (a:Account {id:row.id}) SET a += row.properties", {
+        "rows": [{"id": a.observation.id, "properties": _account_analysis(a)} for a in accounts]})
+    db.execute("UNWIND $rows AS row MATCH (a:Account {id:row.id}), "
+               "(s:Signal {managed_by:$owner, code:row.code}) "
+               "CREATE (a)-[f:FLAGGED]->(s) SET f = row.properties", {**params, "rows": _flag_rows(accounts)})
+    db.execute("MERGE (m:AnalysisMeta {managed_by:$owner}) SET m = $metadata", {**params, "metadata": metadata})
+
+
+def score_store(path: Path = DEFAULT_DATABASE) -> dict[str, object]:
+    """Score the current followers of an identified all-synthetic demo, atomically."""
+    destination = _destination(path)
+    if not destination.is_file():
+        raise DemoStoreError(f"Database does not exist: {path}. Run realcount demo first.")
+    try:
+        _, metadata = read_analysis(destination)
+        return {"action": "unchanged", **metadata}
+    except AnalysisError:
+        pass
+    return _score_transaction(destination)
+
+
+def _score_transaction(path: Path) -> dict[str, object]:
+    with _connect(path, read_only=False) as db:
+        db.autocommit = False
+        try:
+            demo_metadata = _metadata(db)
+            accounts = _analysis_inputs(db, demo_metadata)
+            metadata = _analysis_meta(accounts, demo_metadata["reference_time"])
+            try:
+                _check_analysis(db, accounts, metadata)
+            except AnalysisError:
+                pass
+            else:
+                db.rollback()
+                return {"action": "unchanged", **metadata}
+            _persist_analysis(db, accounts, metadata)
+            _check_analysis(db, accounts, metadata)
+            db.commit()
+            return {"action": "scored", **metadata}
+        except Exception:
+            db.rollback()
+            raise
+
+
+def read_analysis(path: Path = DEFAULT_DATABASE) -> tuple[tuple[ScoredAccount, ...], dict[str, object]]:
+    """Open read-only, verify freshness and completeness, then expose the persisted analysis."""
+    if not path.is_file():
+        raise DemoStoreError(f"Database does not exist: {path}. Run realcount demo first.")
+    with _connect(path) as db:
+        demo_metadata = _metadata(db)
+        accounts = _analysis_inputs(db, demo_metadata)
+        metadata = _analysis_meta(accounts, demo_metadata["reference_time"])
+        try:
+            _check_analysis(db, accounts, metadata)
+        except AnalysisError as exc:
+            raise AnalysisError(f'Analysis missing, incomplete or stale. Run realcount score --database "{path}" first.') from exc
+        return accounts, metadata

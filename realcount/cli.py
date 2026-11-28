@@ -8,9 +8,10 @@ from typing import Annotated
 import typer
 
 from .demo_data import DEFAULT_SEED
-from .graph import DEFAULT_DATABASE, DemoStoreError, build_demo, inspect_store
+from .graph import DEFAULT_DATABASE, DemoStoreError, build_demo, inspect_store, read_analysis, score_store
+from .report import build_report, render_text
 
-app = typer.Typer(no_args_is_help=True, help="Build and inspect a synthetic follower graph.")
+app = typer.Typer(no_args_is_help=True, help="Build, score and inspect a synthetic follower graph.")
 
 
 @app.command()
@@ -19,16 +20,18 @@ def demo(
     seed: Annotated[int, typer.Option(min=0, max=2**63 - 1)] = DEFAULT_SEED,
     rebuild: Annotated[bool, typer.Option(help="Replace only an identified synthetic demo.")] = False,
 ) -> None:
-    """Create 2,000 synthetic followers or reuse the same demo."""
+    """Create or reuse 2,000 synthetic followers, then persist their scores."""
     started = perf_counter()
     try:
         result = build_demo(database, seed=seed, rebuild=rebuild)
+        analysis = score_store(database)
     except (DemoStoreError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
     typer.echo(json.dumps({"action": result.action, "database": str(result.path),
                           "followers": result.followers, "seed": result.seed,
                           "logical_digest": result.digest,
+                          "analysis": analysis,
                           "elapsed_seconds": round(perf_counter() - started, 3)}, indent=2))
 
 
@@ -39,6 +42,34 @@ def inspect_command(
     """Print fixture counts and graph relationships from a read-only connection."""
     try:
         typer.echo(json.dumps(inspect_store(database), indent=2, sort_keys=True))
+    except (DemoStoreError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
+@app.command()
+def score(
+    database: Annotated[Path, typer.Option("--database", "-d")] = DEFAULT_DATABASE,
+) -> None:
+    """Persist base signals and tiers for current synthetic followers."""
+    started = perf_counter()
+    try:
+        result = score_store(database)
+        typer.echo(json.dumps({**result, "elapsed_seconds": round(perf_counter() - started, 3)}, indent=2))
+    except (DemoStoreError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
+@app.command()
+def report(
+    database: Annotated[Path, typer.Option("--database", "-d")] = DEFAULT_DATABASE,
+    json_output: Annotated[bool, typer.Option("--json", help="Print machine-readable JSON.")] = False,
+) -> None:
+    """Read verified persisted analysis; refuse stale or incomplete scores."""
+    try:
+        result = build_report(*read_analysis(database))
+        typer.echo(json.dumps(result, indent=2, sort_keys=True) if json_output else render_text(result))
     except (DemoStoreError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
