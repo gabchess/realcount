@@ -146,6 +146,21 @@ def explain(
 
 
 @app.command()
+def ui(
+    database: Annotated[str, typer.Option("--database", "-d", help="Literal path to a synthetic .rl store.")] = str(DEFAULT_DATABASE),
+    port: Annotated[int, typer.Option(min=1024, max=65535, help="Local dashboard port.")] = 8501,
+) -> None:
+    """Open a read-only dashboard at 127.0.0.1 after checking the saved analysis."""
+    from .dashboard import launch
+
+    try:
+        launch(database, port)
+    except (DemoStoreError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
+@app.command()
 def report(
     database: Annotated[Path, typer.Option("--database", "-d")] = DEFAULT_DATABASE,
     json_output: Annotated[bool, typer.Option("--json", help="Print machine-readable JSON.")] = False,
