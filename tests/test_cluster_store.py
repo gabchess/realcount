@@ -35,6 +35,7 @@ def small(tmp_path):
             change(path, f"CREATE (n:{label} {{{key}:$value}}) SET n += $source "
                    f"WITH n MATCH (a:Account) WHERE a.id IN $ids CREATE (a)-[r:{relation}]->(n) "
                    "SET r = $source", value=members, ids=list(members))
+    graph.protect_store(path)
     return path
 
 
@@ -46,6 +47,7 @@ def test_cli_overlap_examples_strength_and_graph_paths(small):
     assert invoke("score", small).exit_code == 0
     result = invoke("cluster", small)
     assert result.exit_code == 0, result.output
+    assert invoke("score", small).exit_code == 0
     report = invoke("report", small, "--json")
     assert report.exit_code == 0, report.output
     rings = json.loads(report.output)["rings"]
@@ -125,7 +127,8 @@ def test_report_rejects_stale_groups_including_ungrouped_edges(small, mutation):
     change(small, mutation)
     before = small.read_bytes()
     report = invoke("report", small)
-    assert report.exit_code == 1 and f'realcount cluster --database "{small}"' in report.output
+    assert report.exit_code == 1 and "realcount cluster" in report.output
+    assert "original --database argument" in report.output
     assert small.read_bytes() == before
     assert graph.cluster_store(small)["action"] == "clustered"
 
@@ -179,6 +182,16 @@ def test_demo_recovers_planted_sets_and_reuses_distinct_followers(tmp_path, monk
     assert {r["size"]: set(r["ids"]) for r in memberships} == {
         size: {f"synthetic-{i:04d}" for i in range(start, start + size)}
         for start, size in ((461, 40), (501, 25), (526, 15))}
+    full = json.loads(invoke("report", path, "--json").output)
+    assert {k: v["count"] for k,v in full["tiers"].items()} == {
+        "protected": 100, "ring": 74, "low_signal": 160, "dormant": 300, "healthy": 1366}
+    overlapping = rows(path, "MATCH (m:Me)<-[:FOLLOWS]-(a:Account)-[:ENGAGED]->(:Post)<-[:AUTHORED]-(m) "
+                       "WHERE a.planted_group IS NOT NULL RETURN DISTINCT a.id AS id")
+    assert len(overlapping) == 5
+    for member in overlapping:
+        fan = json.loads(invoke("explain", path, member["id"], "--json").output)
+        assert fan["tier"] == "protected" and len(fan["memberships"]) == 1
+        assert len(fan["flags"]) == 5 and len(fan["protection"][0]["evidence"]) == 4
     change(path, "MATCH (a:Account {id:'synthetic-0461'}), (m:Me) "
            "CREATE (a)-[r:FOLLOWS]->(m) SET r=$source")
     before = path.read_bytes()
@@ -201,7 +214,8 @@ def test_invalid_group_reference_date_names_repair_command(small):
     change(small, "MATCH (m:DemoMeta) SET m.reference_time='unknown'")
     before = small.read_bytes()
     report = invoke("report", small)
-    assert report.exit_code == 1 and f'realcount cluster --database "{small}"' in report.output
+    assert report.exit_code == 1 and "realcount cluster" in report.output
+    assert "original --database argument" in report.output
     cluster = invoke("cluster", small)
     assert cluster.exit_code == 1 and "timezone-aware" in cluster.output
     assert small.read_bytes() == before

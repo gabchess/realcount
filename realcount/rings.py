@@ -5,7 +5,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from itertools import combinations
 
-from .signals import digest
+from .values import digest
 
 OWNER = "realcount.clustering"
 VERSION = "shared-neighbors-blocks-v1"

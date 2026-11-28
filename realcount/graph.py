@@ -12,16 +12,23 @@ from typing import Any, Iterator
 os.environ["DO_NOT_TRACK"] = "1"
 import relate  # noqa: E402
 
-from . import rings
+from . import protection, rings
 from .demo_data import DEFAULT_SEED, SOURCE, SCHEMA_VERSION, DemoData, make_demo
 from .signals import (MANAGED_BY, SCORING_VERSION, SIGNALS, Observation, ScoredAccount,
-                      analysis_metadata, as_of_time, canonical, digest, score_account)
+                      analysis_metadata, as_of_time, score_account)
+from .values import canonical, digest
 
 DEFAULT_DATABASE = Path("data/realcount-demo.rl")
+REUSE_DATABASE = "Reuse your original --database argument for each command."
 
 
 class DemoStoreError(ValueError):
     """Refused a destination or store that is unsafe for demo generation."""
+
+
+def _require_store(path: Path) -> None:
+    if not path.is_file():
+        raise DemoStoreError(f"Database does not exist: {path}. Run realcount demo. {REUSE_DATABASE}")
 
 
 @dataclass(frozen=True)
@@ -205,8 +212,7 @@ def build_demo(path: Path = DEFAULT_DATABASE, *, seed: int = DEFAULT_SEED,
 
 def inspect_store(path: Path = DEFAULT_DATABASE) -> dict[str, Any]:
     """Read demo counts and provenance without creating or changing a store."""
-    if not path.is_file():
-        raise DemoStoreError(f"Database does not exist: {path}")
+    _require_store(path)
     with _connect(path) as db:
         metadata = _metadata(db)
         summary: dict[str, Any] = {"metadata": metadata}
@@ -238,14 +244,13 @@ def inspect_store(path: Path = DEFAULT_DATABASE) -> dict[str, Any]:
 
 def read_account(path: Path, account_id: str) -> dict[str, Any]:
     """Read one fixture and its outgoing evidence for tests and future displays."""
-    if not path.is_file():
-        raise DemoStoreError(f"Database does not exist: {path}")
+    _require_store(path)
     with _connect(path) as db:
         row = db.execute("MATCH (a:Account {id:$id}) RETURN properties(a) AS account LIMIT 1",
                          {"id": account_id}).single()
         edges = [dict(item) for item in db.execute(
             "MATCH (a:Account {id:$id})-[r]->(n) RETURN type(r) AS kind, "
-            "properties(r) AS properties, labels(n) AS target_labels, properties(n) AS target LIMIT 100",
+            "properties(r) AS properties, labels(n) AS target_labels, properties(n) AS target",
             {"id": account_id})]
         return {"account": dict(row["account"]), "edges": edges}
 
@@ -254,25 +259,41 @@ class AnalysisError(DemoStoreError):
     """Scoring is missing, stale or incomplete; the report must not publish it."""
 
 
+class PrerequisiteError(AnalysisError):
+    """Refresh a source analysis before scoring."""
+
+
 def _check_me(db: Any) -> None:
     owners = list(db.execute("MATCH (m:Me) RETURN m.id AS id LIMIT 2"))
     if len(owners) != 1 or owners[0]["id"] != "synthetic-me":
         raise DemoStoreError("Analysis requires exactly one identified synthetic Me node.")
 
 
-def _analysis_inputs(db: Any, metadata: dict[str, Any]) -> tuple[ScoredAccount, ...]:
+def _analysis_inputs(db: Any, metadata: dict[str, Any], clusters: rings.Analysis | None
+                     ) -> tuple[ScoredAccount, ...]:
     _check_me(db)
     protections: dict[str, list[str]] = {}
     for row in db.execute("MATCH (a:Account)-[:FOLLOWS]->(:Me) "
-                          "WITH DISTINCT a MATCH (a)-[:PROTECTED_BY]->(rule) "
-                          "RETURN a.id AS id, properties(rule) AS rule"):
-        protections.setdefault(row["id"], []).append(canonical(dict(row["rule"])))
+                          "WITH DISTINCT a MATCH (a)-[p:PROTECTED_BY]->(rule) "
+                          "RETURN DISTINCT a.id AS id, properties(rule) AS rule, labels(rule) AS labels, "
+                          "elementId(rule) AS target, properties(p) AS edge"):
+        if row["edge"].get("managed_by") == protection.OWNER:
+            proof = {"rule": _owned(row["rule"], RULE_FIELDS), "edge": _owned(row["edge"], PROTECTION_EDGE_FIELDS),
+                     "labels": ["Rule"]}
+        else:
+            proof = {key: row[key] for key in ("rule", "edge", "labels", "target")}
+        protections.setdefault(row["id"], []).append(canonical(proof))
+    memberships: dict[str, list[str]] = {}
+    for ring in clusters.rings if clusters else ():
+        for member in ring.members:
+            memberships.setdefault(member, []).append(ring.id)
     rows = list(db.execute("MATCH (a:Account)-[:FOLLOWS]->(:Me) "
                            "RETURN DISTINCT elementId(a) AS node_id, properties(a) AS account"))
     try:
         as_of = as_of_time(metadata.get("reference_time"))
         observed = [Observation.from_properties(dict(row["account"]),
-                    tuple(protections.get(row["account"].get("id"), []))) for row in rows]
+                    tuple(protections.get(row["account"].get("id"), [])),
+                    tuple(memberships.get(row["account"].get("id"), []))) for row in rows]
     except ValueError as exc:
         raise DemoStoreError(str(exc)) from exc
     if len({a.id for a in observed}) != len(observed):
@@ -283,7 +304,7 @@ def _analysis_inputs(db: Any, metadata: dict[str, Any]) -> tuple[ScoredAccount, 
 def _account_analysis(account: ScoredAccount) -> dict[str, object]:
     return {"score": account.score, "tier": account.tier, "analysis_owner": MANAGED_BY,
             "analysis_version": SCORING_VERSION, "activity_status": account.activity,
-            "analysis_input_digest": digest(asdict(account.observation)),
+            "analysis_input_digest": digest(account.observation),
             "analysis_dimensions": canonical(account.dimensions)}
 
 
@@ -305,54 +326,107 @@ def _analysis_meta(accounts: tuple[ScoredAccount, ...], reference_time: str) -> 
 
 def _check_analysis(db: Any, accounts: tuple[ScoredAccount, ...], expected: dict[str, object]) -> None:
     """Validate persisted results as well as inputs; a digest alone cannot catch partial writes."""
-    stale = "Analysis missing, incomplete or stale. Run realcount score --database <path> first."
+    stale = "Stored score records differ from the current analysis."
     params = {"owner": MANAGED_BY}
-    metadata = [dict(r["metadata"]) for r in db.execute(
+    metadata = [{key: r["metadata"].get(key) for key in expected} for r in db.execute(
         "MATCH (m:AnalysisMeta {managed_by:$owner}) RETURN properties(m) AS metadata", params)]
-    if metadata != [expected]:
+    if canonical(metadata) != canonical([expected]):
         raise AnalysisError(stale)
-    stored_accounts = [dict(r["account"]) for r in db.execute(
-        "MATCH (a:Account {analysis_owner:$owner}) RETURN properties(a) AS account", params)]
+    stored_accounts = [dict(r["account"]) if r["current"] else {} for r in db.execute(
+        "MATCH (a:Account {analysis_owner:$owner}) RETURN properties(a) AS account, "
+        "EXISTS { MATCH (a)-[:FOLLOWS]->(:Me) } AS current", params)]
     expected_accounts = [{"id": a.observation.id, **_account_analysis(a)} for a in accounts]
     fields = ("id", "score", "tier", "analysis_owner", "analysis_version", "activity_status",
               "analysis_input_digest", "analysis_dimensions")
     actual_accounts = [{key: a.get(key) for key in fields} for a in stored_accounts]
-    signals = [dict(r["signal"]) for r in db.execute(
+    definitions = _signal_rows()
+    signals = [{key: r["signal"].get(key) for key in definitions[0]} for r in db.execute(
         "MATCH (s:Signal {managed_by:$owner}) RETURN properties(s) AS signal", params)]
     flags = [dict(r) for r in db.execute(
         "MATCH (a)-[f:FLAGGED {managed_by:$owner}]->(s) "
-        "RETURN a.id AS id, s.code AS code, properties(f) AS properties", params)]
-    for actual, wanted in ((actual_accounts, expected_accounts), (signals, _signal_rows()),
+        "RETURN CASE WHEN a:Account AND EXISTS { MATCH (a)-[:FOLLOWS]->(:Me) } THEN a.id END AS id, "
+        "CASE WHEN s:Signal AND s.managed_by=$owner THEN s.code END AS code, properties(f) AS properties", params)]
+    for actual, wanted in ((actual_accounts, expected_accounts), (signals, definitions),
                            (flags, _flag_rows(accounts))):
         if sorted(map(canonical, actual)) != sorted(map(canonical, wanted)):
             raise AnalysisError(stale)
 
 
+def _obsolete_nodes(db: Any, label: str, definitions: list[dict], fields: set[str],
+                    owner: str, edge_type: str, operation: str) -> list[str]:
+    """Keep one physical node per definition, preferring nodes that carry other data."""
+    wanted = {row.get("code") for row in definitions}
+    records = []
+    for row in db.execute(
+        f"MATCH (n:{label} {{managed_by:$owner}}) RETURN properties(n) AS props, labels(n) AS labels, "
+        "elementId(n) AS node, EXISTS { MATCH (n)-[r]-() "
+        "WHERE coalesce(r.managed_by,'') <> $owner OR type(r) <> $edge_type } AS referenced",
+        {"owner": owner, "edge_type": edge_type},
+    ):
+        properties = row["props"]
+        extra = sorted(properties.keys() - fields)
+        labels = sorted(set(row["labels"]) - {label})
+        conflicts = []
+        if row["referenced"]:
+            conflicts.append("external reference")
+        if extra:
+            conflicts.append("additional properties " + ", ".join(extra))
+        if labels:
+            conflicts.append("additional labels " + ", ".join(labels))
+        code = properties.get("code") if "code" in fields else None
+        records.append((row["node"], code, conflicts))
+
+    obsolete = []
+    for node, code, conflicts in sorted(records, key=lambda record: (not record[2], record[0])):
+        if (isinstance(code, str) or "code" not in fields) and code in wanted:
+            wanted.remove(code)
+        elif conflicts:
+            detail = ", ".join(conflicts)
+            raise DemoStoreError(f"Cannot retire {label} {code!r} ({node}): {detail}. "
+                                 f"Move its independent data or links to a record you want to keep before {operation}.")
+        else:
+            obsolete.append(node)
+    return obsolete
+
+
 def _persist_analysis(db: Any, accounts: tuple[ScoredAccount, ...], metadata: dict[str, object]) -> None:
     """Replace only this scorer's derived fields and edges, within the caller's transaction."""
     params = {"owner": MANAGED_BY}
+    definitions = _signal_rows()
+    obsolete = _obsolete_nodes(db, "Signal", definitions, set(definitions[0]), MANAGED_BY, "FLAGGED", "scoring")
+    obsolete.extend(_obsolete_nodes(db, "AnalysisMeta", [metadata], set(metadata), MANAGED_BY, "FLAGGED", "scoring"))
+    for row in db.execute("MATCH ()-[f:FLAGGED {managed_by:$owner}]->() RETURN keys(f) AS fields, "
+                          "elementId(f) AS edge", params):
+        extra = set(row["fields"]) - {"weight", "evidence", "managed_by", "synthetic", "provenance"}
+        if extra:
+            raise DemoStoreError(f"Managed FLAGGED edge {row['edge']} has additional properties: "
+                                 f"{', '.join(sorted(extra))}. Move these properties before scoring.")
     db.execute("MATCH ()-[f:FLAGGED {managed_by:$owner}]->() DELETE f", params)
+    db.execute("MATCH (n) WHERE elementId(n) IN $obsolete DELETE n", {"obsolete": obsolete})
     db.execute("MATCH (a:Account {analysis_owner:$owner}) "
                "REMOVE a.score, a.tier, a.analysis_owner, a.analysis_version, "
                "a.activity_status, a.analysis_input_digest, a.analysis_dimensions", params)
     db.execute("UNWIND $rows AS row MERGE (s:Signal {managed_by:$owner, code:row.code}) "
-               "SET s = row", {**params, "rows": _signal_rows()})
-    db.execute("UNWIND $rows AS row MATCH (a:Account {id:row.id}) SET a += row.properties", {
+               "SET s += row", {**params, "rows": definitions})
+    db.execute("UNWIND $rows AS row MATCH (a:Account {id:row.id}) "
+               "WHERE EXISTS { MATCH (a)-[:FOLLOWS]->(:Me) } SET a += row.properties", {
         "rows": [{"id": a.observation.id, "properties": _account_analysis(a)} for a in accounts]})
     db.execute("UNWIND $rows AS row MATCH (a:Account {id:row.id}), "
                "(s:Signal {managed_by:$owner, code:row.code}) "
+               "WHERE EXISTS { MATCH (a)-[:FOLLOWS]->(:Me) } "
                "CREATE (a)-[f:FLAGGED]->(s) SET f = row.properties", {**params, "rows": _flag_rows(accounts)})
-    db.execute("MERGE (m:AnalysisMeta {managed_by:$owner}) SET m = $metadata", {**params, "metadata": metadata})
+    db.execute("MERGE (m:AnalysisMeta {managed_by:$owner}) SET m += $metadata", {**params, "metadata": metadata})
 
 
 def score_store(path: Path = DEFAULT_DATABASE) -> dict[str, object]:
     """Score the current followers of an identified all-synthetic demo, atomically."""
     destination = _destination(path)
-    if not destination.is_file():
-        raise DemoStoreError(f"Database does not exist: {path}. Run realcount demo first.")
+    _require_store(destination)
     try:
         _, metadata = read_analysis(destination)
         return {"action": "unchanged", **metadata}
+    except PrerequisiteError:
+        raise
     except AnalysisError:
         pass
     return _score_transaction(destination)
@@ -363,7 +437,9 @@ def _score_transaction(path: Path) -> dict[str, object]:
         db.autocommit = False
         try:
             demo_metadata = _metadata(db)
-            accounts = _analysis_inputs(db, demo_metadata)
+            clusters = _read_clusters(db, demo_metadata)
+            _read_protection(db, demo_metadata)
+            accounts = _analysis_inputs(db, demo_metadata, clusters)
             metadata = _analysis_meta(accounts, demo_metadata["reference_time"])
             try:
                 _check_analysis(db, accounts, metadata)
@@ -383,20 +459,23 @@ def _score_transaction(path: Path) -> dict[str, object]:
 
 def read_analysis(path: Path = DEFAULT_DATABASE) -> tuple[tuple[ScoredAccount, ...], dict[str, object]]:
     """Open read-only, verify freshness and completeness, then expose the persisted analysis."""
-    if not path.is_file():
-        raise DemoStoreError(f"Database does not exist: {path}. Run realcount demo first.")
+    _require_store(path)
     with _connect(path) as db:
-        return _read_scores(db, path, _metadata(db))
+        meta = _metadata(db)
+        clusters = _read_clusters(db, meta)
+        _read_protection(db, meta)
+        return _read_scores(db, meta, clusters)
 
 
-def _read_scores(db: Any, path: Path, demo_metadata: dict[str, Any]
+def _read_scores(db: Any, demo_metadata: dict[str, Any], clusters: rings.Analysis | None
                  ) -> tuple[tuple[ScoredAccount, ...], dict[str, object]]:
-    accounts = _analysis_inputs(db, demo_metadata)
+    accounts = _analysis_inputs(db, demo_metadata, clusters)
     metadata = _analysis_meta(accounts, demo_metadata["reference_time"])
     try:
         _check_analysis(db, accounts, metadata)
     except AnalysisError as exc:
-        raise AnalysisError(f'Analysis missing, incomplete or stale. Run realcount score --database "{path}" first.') from exc
+        raise AnalysisError("Stored scores are incomplete or stale. "
+                            f"Run realcount score. {REUSE_DATABASE}") from exc
     return accounts, metadata
 
 
@@ -436,7 +515,7 @@ def _cluster_rows(analysis: rings.Analysis) -> dict[str, list[dict]]:
     }
 
 
-def _cluster_digest(rows: dict[str, list[dict]]) -> str:
+def _rows_digest(rows: dict[str, list[dict]]) -> str:
     return digest({key: sorted(map(canonical, values)) for key, values in rows.items()})
 
 
@@ -480,7 +559,7 @@ def _cluster_meta_rows(db: Any) -> list[dict]:
 def _cluster_current(db: Any, demo_meta: dict, expected: dict) -> bool:
     return (demo_meta.get("cluster_owner") == rings.OWNER
             and canonical(_cluster_meta_rows(db)) == canonical([expected])
-            and _cluster_digest(_stored_clusters(db)) == expected["result_digest"])
+            and _rows_digest(_stored_clusters(db)) == expected["result_digest"])
 
 
 def _persist_clusters(db: Any, output: dict[str, list[dict]], meta: dict) -> None:
@@ -523,15 +602,14 @@ def _expected_clusters(db: Any, demo_meta: dict) -> tuple[rings.Analysis, dict[s
         raise DemoStoreError("The cluster marker belongs to another owner.")
     analysis = _cluster_inputs(db)
     output = _cluster_rows(analysis)
-    meta = _cluster_metadata(analysis, demo_meta.get("reference_time"), _cluster_digest(output))
+    meta = _cluster_metadata(analysis, demo_meta.get("reference_time"), _rows_digest(output))
     return analysis, output, meta
 
 
 def cluster_store(path: Path = DEFAULT_DATABASE) -> dict[str, object]:
     """Preflight read-only, then recheck and replace the owned analysis in a transaction."""
     destination = _destination(path)
-    if not destination.is_file():
-        raise DemoStoreError(f"Database does not exist: {path}. Run realcount demo first.")
+    _require_store(destination)
     with _connect(destination) as db:
         demo_meta = _metadata(db)
         _, _, meta = _expected_clusters(db, demo_meta)
@@ -555,20 +633,212 @@ def cluster_store(path: Path = DEFAULT_DATABASE) -> dict[str, object]:
             raise
 
 
+def _read_clusters(db: Any, demo_meta: dict) -> rings.Analysis | None:
+    if "cluster_owner" not in demo_meta and not _cluster_meta_rows(db) and not any(_stored_clusters(db).values()):
+        return None
+    try:
+        analysis, _, meta = _expected_clusters(db, demo_meta)
+    except DemoStoreError as exc:
+        raise PrerequisiteError(f"{exc} Correct the input and run realcount cluster. {REUSE_DATABASE}") from exc
+    if not _cluster_current(db, demo_meta, meta):
+        raise PrerequisiteError("Group analysis is incomplete or stale. Run realcount cluster first. "
+                                f"Follow it with realcount protect and finish with realcount score. {REUSE_DATABASE}")
+    return analysis
+
+
 def read_report_inputs(path: Path = DEFAULT_DATABASE
                        ) -> tuple[tuple[ScoredAccount, ...], dict[str, object], rings.Analysis | None]:
     """Read and verify both analyses against the same synthetic store."""
-    if not path.is_file():
-        raise DemoStoreError(f"Database does not exist: {path}. Run realcount demo first.")
+    _require_store(path)
     with _connect(_destination(path)) as db:
         demo_meta = _metadata(db)
-        analysis = None
-        if "cluster_owner" in demo_meta or _cluster_meta_rows(db) or any(_stored_clusters(db).values()):
-            try:
-                analysis, _, meta = _expected_clusters(db, demo_meta)
-            except DemoStoreError as exc:
-                raise AnalysisError(f'{exc} Correct the input and run realcount cluster --database "{path}".') from exc
-            if not _cluster_current(db, demo_meta, meta):
-                raise AnalysisError(f'Group analysis is incomplete or stale. Run realcount cluster --database "{path}".')
-        accounts, scoring = _read_scores(db, path, demo_meta)
+        analysis = _read_clusters(db, demo_meta)
+        _read_protection(db, demo_meta)
+        accounts, scoring = _read_scores(db, demo_meta, analysis)
         return accounts, scoring, analysis
+
+
+PROTECT_TAG = {"managed_by": protection.OWNER, "analysis_version": protection.VERSION,
+               "synthetic": True, "provenance": SOURCE}
+RULE_FIELDS = set(PROTECT_TAG) | {"code", "label"}
+PROTECTION_EDGE_FIELDS = set(PROTECT_TAG) | {"evidence"}
+PROTECTION_META_FIELDS = set(PROTECT_TAG) | {"version", "as_of", "input_digest", "result_digest",
+                                             "account_count", "reason_count"}
+
+
+def _owned(properties: dict, fields: set[str]) -> dict:
+    return {key: properties[key] for key in fields if key in properties}
+
+
+def _protection_inputs(db: Any, demo_meta: dict) -> protection.Protection:
+    _check_me(db)
+    try:
+        as_of = as_of_time(demo_meta.get("reference_time"))
+    except ValueError as exc:
+        raise DemoStoreError(str(exc)) from exc
+    if demo_meta.get("protection_owner", protection.OWNER) != protection.OWNER:
+        raise DemoStoreError("The protection marker belongs to another owner.")
+    followers = list(db.execute("MATCH (:Me)<-[:FOLLOWS]-(a:Account) WITH DISTINCT a "
+                                "RETURN a.id AS id, a.verified AS verified"))
+    ids = [r["id"] for r in followers]
+    if any(not isinstance(i, str) or not i.strip() for i in ids) or len(ids) != len(set(ids)):
+        raise DemoStoreError("Current followers must have unique nonblank string ids.")
+    queries = (
+        "MATCH (m:Me)<-[:FOLLOWS]-(a:Account)-[e:ENGAGED]->(p) "
+        "RETURN DISTINCT a.id AS id, m.id AS owner, p.id AS post, elementId(p) AS post_node, "
+        "labels(p) AS target_labels, p.created_at AS post_created_at, "
+        "a.created_at AS account_created_at, e.kind AS kind, e.at AS at, "
+        "EXISTS { MATCH (m)-[:AUTHORED]->(p) } AS owner_authored",
+        "MATCH (m:Me)-[:FOLLOWS]->(a:Account)-[:FOLLOWS]->(m) RETURN DISTINCT a.id AS id, m.id AS owner",
+        "MATCH (:Me)<-[:FOLLOWS]-(a:Account)<-[:INCLUDES]-(l:Allowlist) RETURN DISTINCT "
+        "a.id AS id, l.id AS allowlist, elementId(l) AS allowlist_node",
+    )
+    events, mutuals, inclusions = (sorted((dict(r) for r in db.execute(q)), key=canonical) for q in queries)
+    return protection.derive(followers, events, mutuals, inclusions, as_of)
+
+
+def _protection_output(view: protection.Protection) -> dict:
+    return {
+        "rules": [{**PROTECT_TAG, "code": code, "label": label} for code, label in protection.RULES.items()],
+        "edges": [{"id": identity, "code": code, "properties": {**PROTECT_TAG, "evidence": canonical(evidence)}}
+                  for identity, reasons in view.reasons.items() for code, evidence in reasons.items()],
+    }
+
+
+def _protection_edges(db: Any):
+    return db.execute("MATCH (a)-[p:PROTECTED_BY {managed_by:$owner}]->(r) RETURN "
+                      "CASE WHEN a:Account AND EXISTS { MATCH (a)-[:FOLLOWS]->(:Me) } THEN a.id END AS id, "
+                      "CASE WHEN r:Rule AND r.managed_by=$owner THEN r.code END AS code, "
+                      "properties(p) AS properties, elementId(p) AS edge, elementId(r) AS target ORDER BY edge",
+                      {"owner": protection.OWNER})
+
+
+def _stored_protection(db: Any) -> dict:
+    params = {"owner": protection.OWNER}
+    return {
+        "rules": [_owned(r["rule"], RULE_FIELDS) for r in db.execute(
+            "MATCH (r:Rule {managed_by:$owner}) RETURN properties(r) AS rule", params)],
+        "edges": [{"id": r["id"], "code": r["code"], "properties": _owned(r["properties"], PROTECTION_EDGE_FIELDS)}
+                  for r in _protection_edges(db)],
+    }
+
+
+def _expected_protection(db: Any, demo_meta: dict) -> tuple[protection.Protection, dict, dict]:
+    view = _protection_inputs(db, demo_meta)
+    output = _protection_output(view)
+    meta = {**PROTECT_TAG, "version": protection.VERSION, "as_of": demo_meta["reference_time"],
+            "input_digest": view.input_digest, "result_digest": _rows_digest(output),
+            "account_count": len(view.reasons), "reason_count": len(output["edges"])}
+    return view, output, meta
+
+
+def _protection_current(db: Any, demo_meta: dict, expected: dict) -> bool:
+    records = [_owned(r["meta"], PROTECTION_META_FIELDS) for r in db.execute(
+        "MATCH (m:ProtectionMeta {managed_by:$owner}) RETURN properties(m) AS meta", {"owner": protection.OWNER})]
+    return (demo_meta.get("protection_owner") == protection.OWNER and canonical(records) == canonical([expected])
+            and _rows_digest(_stored_protection(db)) == expected["result_digest"])
+
+
+def _read_protection(db: Any, demo_meta: dict) -> protection.Protection:
+    view, _, expected = _expected_protection(db, demo_meta)
+    if not _protection_current(db, demo_meta, expected):
+        raise PrerequisiteError("Protection results are incomplete or stale. "
+                                f"Run realcount protect, then realcount score. {REUSE_DATABASE}")
+    return view
+
+
+def _persist_protection(db: Any, output: dict, meta: dict) -> None:
+    params = {"owner": protection.OWNER}
+    obsolete = _obsolete_nodes(db, "Rule", output["rules"], RULE_FIELDS, protection.OWNER,
+                               "PROTECTED_BY", "running protect")
+    obsolete.extend(_obsolete_nodes(db, "ProtectionMeta", [meta], PROTECTION_META_FIELDS,
+                                    protection.OWNER, "PROTECTED_BY", "running protect"))
+    missing = {(edge["id"], edge["code"]): edge for edge in output["edges"]}
+    discarded = []
+    updates = []
+    # Keep an annotated edge when an unannotated duplicate connects the same records.
+    for row in sorted(_protection_edges(db), key=lambda r: not (r["properties"].keys() - PROTECTION_EDGE_FIELDS)):
+        code = row["code"]
+        desired = None
+        if row["target"] not in obsolete and isinstance(code, str):
+            desired = missing.pop((row["id"], code), None)
+        if desired is not None:
+            if canonical(_owned(row["properties"], PROTECTION_EDGE_FIELDS)) != canonical(desired["properties"]):
+                updates.append({"edge": row["edge"], "properties": desired["properties"]})
+        else:
+            extra = row["properties"].keys() - PROTECTION_EDGE_FIELDS
+            if extra:
+                raise DemoStoreError(f"Cannot retire PROTECTED_BY {row['edge']}: additional properties "
+                                     f"{', '.join(sorted(extra))}. Move these properties before running protect.")
+            discarded.append(row["edge"])
+    db.execute("MATCH ()-[p:PROTECTED_BY {managed_by:$owner}]->() WHERE elementId(p) IN $discarded DELETE p",
+               {**params, "discarded": discarded})
+    db.execute("MATCH (n) WHERE elementId(n) IN $obsolete DELETE n", {"obsolete": obsolete})
+    db.execute("UNWIND $rows AS row MATCH ()-[p:PROTECTED_BY]->() WHERE elementId(p)=row.edge "
+               "SET p += row.properties", {"rows": updates})
+    db.execute("UNWIND $rows AS row MERGE (r:Rule {managed_by:$owner,code:row.code}) SET r += row",
+               {**params, "rows": output["rules"]})
+    db.execute("UNWIND $rows AS row MATCH (a:Account {id:row.id}), (r:Rule {managed_by:$owner,code:row.code}) "
+               "WHERE EXISTS { MATCH (a)-[:FOLLOWS]->(:Me) } CREATE (a)-[p:PROTECTED_BY]->(r) "
+               "SET p=row.properties", {**params, "rows": list(missing.values())})
+    db.execute("MERGE (m:ProtectionMeta {managed_by:$owner}) SET m += $meta", {**params, "meta": meta})
+    db.execute("MATCH (d:DemoMeta) SET d.protection_owner=$owner", params)
+
+
+def protect_store(path: Path = DEFAULT_DATABASE) -> dict:
+    destination = _destination(path)
+    _require_store(destination)
+    with _connect(destination) as db:
+        demo_meta = _metadata(db)
+        _, _, meta = _expected_protection(db, demo_meta)
+        if _protection_current(db, demo_meta, meta):
+            return {"action": "unchanged", **meta}
+    with _connect(destination, read_only=False) as db:
+        db.autocommit = False
+        try:
+            demo_meta = _metadata(db)
+            _, output, meta = _expected_protection(db, demo_meta)
+            if _protection_current(db, demo_meta, meta):
+                db.rollback()
+                return {"action": "unchanged", **meta}
+            _persist_protection(db, output, meta)
+            if not _protection_current(db, _metadata(db), meta):
+                raise AnalysisError("Stored protection failed verification.")
+            db.commit()
+            return {"action": "protected", **meta}
+        except Exception:
+            db.rollback()
+            raise
+
+
+def explain_account(path: Path, identity: str) -> dict:
+    from .explain import build_explanation
+
+    _require_store(path)
+    with _connect(_destination(path)) as db:
+        meta = _metadata(db)
+        _check_me(db)
+        handle = identity.startswith("@")
+        needle = identity[1:].casefold() if handle else identity
+        matches = []
+        for row in db.execute("MATCH (a:Account)-[:FOLLOWS]->(:Me) WITH DISTINCT a "
+                              "RETURN a.id AS id,a.username AS username,a.verified AS verified,"
+                              "a.protected AS private_profile"):
+            key = row["username"] if handle else row["id"]
+            if isinstance(key, str) and (key.casefold() if handle else key) == needle and needle:
+                matches.append(dict(row))
+        if not matches:
+            raise DemoStoreError(f"No current follower matches {identity!r}. Use an account id or @username.")
+        if len(matches) > 1:
+            raise DemoStoreError(f"Ambiguous follower {identity!r}. Use a unique account id.")
+        clusters = _read_clusters(db, meta)
+        protections = _read_protection(db, meta)
+        accounts, scoring = _read_scores(db, meta, clusters)
+        current = matches[0]
+        account = next(a for a in accounts if a.observation.id == current["id"])
+        extra_flags = [dict(r) for r in db.execute(
+            "MATCH (:Me)<-[:FOLLOWS]-(a:Account {id:$id}) WITH DISTINCT a MATCH (a)-[f:FLAGGED]->(s) "
+            "WHERE coalesce(f.managed_by,'') <> $owner RETURN s.code AS code,f.weight AS weight,"
+            "f.evidence AS evidence,properties(s) AS target,properties(f) AS edge",
+            {"id": current["id"], "owner": MANAGED_BY})]
+        return build_explanation(account, current, scoring, clusters, protections, extra_flags)

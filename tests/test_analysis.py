@@ -17,6 +17,7 @@ from realcount.report import build_report, render_text
 def scored_store(tmp_path_factory):
     path = tmp_path_factory.mktemp("analysis") / "demo.rl"
     build_demo(path)
+    graph.protect_store(path)
     assert score_store(path)["action"] == "scored"
     return path
 
@@ -51,10 +52,11 @@ def test_round_trip_counts_overlap_and_examples(scored_store):
     assert metadata["denominator"] == 2000
     assert metadata["as_of"] == "2026-11-28T12:00:00Z"
     assert {k: (g["count"], g["percent"]) for k, g in report["tiers"].items()} == {
-        "protected": (0, 0), "low_signal": (200, 10), "dormant": (300, 15), "healthy": (1500, 75)}
+        "protected": (100, 5), "ring": (0, 0), "low_signal": (194, 9.7),
+        "dormant": (300, 15), "healthy": (1406, 70.3)}
     assert {k: g["count"] for k, g in report["signals"].items()} == {
         "dormant_90d": 300, "never_posted": 0, "default_avatar": 40, "empty_bio": 200,
-        "spam_bio": 25, "digit_handle": 40, "follow_farm": 215, "brand_new": 0}
+        "spam_bio": 25, "digit_handle": 40, "follow_farm": 215, "brand_new": 0, "ring_member": 0}
     assert sum(g["count"] for g in report["tiers"].values()) == 2000
     assert sum(g["count"] for g in report["signals"].values()) == 820
     assert report["unknown_activity"]["count"] == 20
@@ -71,7 +73,8 @@ def test_round_trip_counts_overlap_and_examples(scored_store):
     evidence = json.loads(ratio["properties"]["evidence"])
     assert evidence["following"] == fan["account"]["following"]
     assert evidence["followers"] == fan["account"]["followers"]
-    assert "not yet computed" in render_text(report)
+    assert "groups have not been computed" in render_text(report)
+    assert report["protection_rules"]["counts"] == {"engaged":60, "mutual":20, "verified":12, "allowlist":8}
 
 
 def test_idempotence_and_read_only_report_preserve_bytes(copy_store):
@@ -91,10 +94,13 @@ def test_idempotence_and_read_only_report_preserve_bytes(copy_store):
 def test_report_without_scores_refuses_and_never_writes(tmp_path):
     path = tmp_path / "unscored.rl"
     build_demo(path)
+    graph.protect_store(path)
     before = file_hash(path)
     result = CliRunner().invoke(app, ["report", "--database", str(path)])
     assert result.exit_code == 1
     assert "realcount score" in result.output
+    assert "original --database argument" in result.output
+    assert "realcount protect" not in result.output and "realcount cluster" not in result.output
     assert file_hash(path) == before
 
 
@@ -124,6 +130,7 @@ def test_stale_or_incomplete_analysis_is_rejected(copy_store, query):
     with pytest.raises(AnalysisError, match="realcount score"):
         read_analysis(copy_store)
     assert file_hash(copy_store) == before
+    graph.protect_store(copy_store)
     assert score_store(copy_store)["action"] == "scored"
     read_analysis(copy_store)
 
@@ -131,6 +138,7 @@ def test_stale_or_incomplete_analysis_is_rejected(copy_store, query):
 def test_clears_obsolete_flags_and_departed_account_fields(copy_store):
     mutate(copy_store, "MATCH (a:Account {id:'synthetic-0301'}) SET a.bio='filled', a.following=10")
     mutate(copy_store, "MATCH (a:Account {id:'synthetic-0461'})-[f:FOLLOWS]->(:Me) DELETE f")
+    graph.protect_store(copy_store)
     score_store(copy_store)
     changed = read_account(copy_store, "synthetic-0301")
     assert changed["account"]["score"] == 0
@@ -144,6 +152,7 @@ def test_clears_obsolete_flags_and_departed_account_fields(copy_store):
 
 def test_empty_current_population_does_not_count_historical_accounts(copy_store):
     mutate(copy_store, "MATCH (:Account)-[f:FOLLOWS]->(:Me) DELETE f")
+    graph.protect_store(copy_store)
     score_store(copy_store)
     report = build_report(*read_analysis(copy_store))
     assert report["metadata"]["denominator"] == 0
@@ -161,7 +170,7 @@ def test_ground_truth_graph_edits_do_not_invalidate_or_change_scores(copy_store)
 
 def test_existing_graph_protection_wins_and_future_data_survives(copy_store):
     source = {"synthetic": True, "provenance": SOURCE}
-    mutate(copy_store, "MATCH (a:Account {id:'synthetic-0461'}) "
+    mutate(copy_store, "MATCH (a:Account {id:'synthetic-0467'}) "
            "CREATE (rule:Rule {code:'observed-engagement'}) SET rule += $source "
            "CREATE (a)-[p:PROTECTED_BY]->(rule) SET p = $source "
            "CREATE (ring:Ring {id:'future-ring'}) SET ring += $source "
@@ -173,14 +182,14 @@ def test_existing_graph_protection_wins_and_future_data_survives(copy_store):
     with pytest.raises(AnalysisError):
         read_analysis(copy_store)
     score_store(copy_store)
-    account = read_account(copy_store, "synthetic-0461")
+    account = read_account(copy_store, "synthetic-0467")
     assert account["account"]["tier"] == "protected"
     assert account["account"]["score"] == 4
     assert {"MEMBER_OF", "PROTECTED_BY"} <= {e["kind"] for e in account["edges"]}
     with graph._connect(copy_store) as db:
         assert db.execute("MATCH (:Decision)-[:APPROVES]->(:Action)-[:TARGETS]->(:Account) RETURN count(*) AS n").single()["n"] == 1
     report = build_report(*read_analysis(copy_store))
-    assert report["tiers"]["protected"]["count"] == 1
+    assert report["tiers"]["protected"]["count"] == 101
     assert report["tiers"]["protected"]["examples"][0]["observed"]["protection"]
 
 
