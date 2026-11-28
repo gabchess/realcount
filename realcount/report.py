@@ -94,7 +94,7 @@ def render_text(report: dict) -> str:
                       f"{rings['account_count']} distinct followers ({rings['percent']:.2f}%). "
                       "Group membership overlaps the base tiers."])
         for ring in rings["groups"]:
-            examples = ", ".join("@" + (a["username"] or a["id"]) for a in ring["examples"])
+            examples = ", ".join(f"@{a['username'] or a['id']}" for a in ring["examples"])
             lines.append(f"  {ring['id']}: {ring['size']} members, including {examples}.")
             lines.append(f"    {ring['pair_count']} pairs, mean shared families per pair {ring['strength']:.2f}.")
             for feature in ring["features"]:

@@ -62,6 +62,24 @@ def test_cli_overlap_examples_strength_and_graph_paths(small):
     assert "81.82%" in invoke("report", small).output
 
 
+@pytest.mark.parametrize(("username", "display"), [(7, "@7"), (0, "@a")])
+def test_group_report_renders_numeric_username(small, username, display):
+    graph.cluster_store(small)
+    change(small, "MATCH (a:Account {id:'a'}) SET a.username=$username", username=username)
+    graph.score_store(small)
+
+    report = invoke("report", small, "--json")
+    assert report.exit_code == 0, report.output
+    groups = json.loads(report.output)["rings"]["groups"]
+    example = next(a for group in groups for a in group["examples"] if a["id"] == "a")
+    assert example["username"] == username
+    assert type(example["username"]) is int
+
+    report = invoke("report", small)
+    assert report.exit_code == 0, repr(report.exception)
+    assert f"{display}, @b, @c" in report.output
+
+
 def test_cluster_uses_physical_typed_neighbors_and_current_followers(small):
     change(small, "MATCH (a:Account)-[r]->(n) WHERE type(r) <> 'FOLLOWS' DELETE r")
     change(small, "MATCH (a:Account {id:'b'}), (m:Me) CREATE (a)-[r:FOLLOWS]->(m) SET r=$source")
