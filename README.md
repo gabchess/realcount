@@ -6,7 +6,7 @@ Inspect follower signals and supporting observations for 2,000 synthetic account
 
 RealCount is an audience review prototype for creators who want to inspect follower relationships. The offline demo scores observed profile fields and stores the reasons in a queryable graph. Its report shows percentages and examples, including accounts with unknown activity.
 
-The working commands generate fixtures, persist scores and print reports. Group detection and protection rules are future work, along with the UI, MCP configuration and X integration. RealCount cannot remove followers.
+The working commands generate fixtures and persist scores. `report` prints the saved results. Group detection and protection rules are future work, along with the UI and MCP configuration. X integration is also planned. RealCount cannot remove followers.
 
 ## How it uses Relate
 
@@ -128,7 +128,7 @@ realcount demo --rebuild
 python scripts/make_demo.py --database data/another-example.rl
 ```
 
-Use the executable paths above if the virtual environment is not activated. Different seeds require a new destination or `--rebuild`. Generation and scoring refuse arbitrary databases, mixed provenance and any path inside `data/live`. Replacement is staged in the destination directory before the final file move. Close other database clients before rebuilding or scoring.
+Use the executable paths above if the virtual environment is not activated. Different seeds require a new destination or `--rebuild`. Generation and scoring refuse arbitrary databases or mixed provenance. Any path inside `data/live` is also refused. Replacement is staged in the destination directory before the final file move. Close other database clients before rebuilding or scoring.
 
 ### Optional CLI inspection
 

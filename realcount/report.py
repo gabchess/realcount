@@ -8,7 +8,7 @@ TIERS = {"protected": "Protected by existing graph evidence", "low_signal": "Low
          "dormant": "Dormant", "healthy": "Healthy / below threshold"}
 LIMITS = (
     "One point per signal; low-signal requires 2 points across at least 2 measured attributes.",
-    "Scores are transparent heuristics, not calibrated confidence or probabilities.",
+    "The transparent heuristic scores have no calibrated confidence or probability interpretation.",
     "Healthy / below threshold means no review-level combination; it does not prove human identity or activity.",
     "Lexicon matches observe phrases, without judging intent or policy violations.",
     "Rings and protection rules are not yet computed. Existing PROTECTED_BY edges take precedence.",
