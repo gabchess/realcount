@@ -1,5 +1,6 @@
 """Relate storage boundary. All application Cypher lives in this module."""
 
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -20,6 +21,7 @@ from .demo_data import DEFAULT_SEED, SOURCE, SCHEMA_VERSION, DemoData, make_demo
 from .signals import (MANAGED_BY, SCORING_VERSION, SIGNALS, Observation, ScoredAccount,
                       analysis_metadata, as_of_time, score_account)
 from .values import canonical, digest
+from .x_api import LiveError
 
 DEFAULT_DATABASE = Path("data/realcount-demo.rl")
 REUSE_DATABASE = "Reuse your original --database argument for each command."
@@ -1279,3 +1281,143 @@ def execute_review(path: Path = DEFAULT_DATABASE, *, review_token: str | None = 
         pending = _pending_simulations(context, accounts, history)
         _set_step_statuses(db, pending)
         return {**result, "simulated": len(pending)}
+
+
+
+# Live records form one append-only journal. Its typed nodes and edges also expose
+# the selected account, approval and each provider observation to read-only Cypher.
+_LIVE_SOURCE = "realcount.live.v1"
+_LIVE_KINDS = {"Refresh", "Page", "Snapshot", "Decision", "Action", "Observation"}
+
+
+class LiveJournal:
+    def __init__(self, path: Path, owner: str, store_id: str, *, create=False):
+        self.path, self.owner, self.store_id = path, owner, store_id
+        self.source = {"owner": owner, "provenance": _LIVE_SOURCE}
+        self.events = []
+        self.tip = store_id
+        self.meta = {**self.source, "id": store_id, "path": str(path), "version": 1}
+        try:
+            if not path.exists():
+                if not create:
+                    raise LiveError("No authenticated live store. Run live ingest first.")
+                with _connect(path, read_only=False) as db:
+                    db.execute("CREATE (m:LiveMeta) SET m = $props",
+                               {"props": {**self.meta, "tip": store_id, "seq": 0}})
+            with _connect(self.path) as db:
+                self.events, self.tip = self._read(db)
+        except LiveError:
+            raise
+        except Exception:
+            raise LiveError("Live store validation failed. Restore the matching owner files.") from None
+
+    def _record(self, event, seq, prev):
+        body = canonical(event)
+        return {**self.source, "id": event["id"], "kind": event["kind"], "at": event["at"],
+                "target": event.get("target", ""), "decision": event.get("decision", ""),
+                "state": event.get("state", ""), "seq": seq, "body": body,
+                "hash": digest([self.store_id, seq, prev, event])}
+
+    def _edges(self, event):
+        yield self.store_id, "RECORDED", event["id"]
+        if event.get("target"):
+            yield event["id"], "TARGETS", "user/" + event["target"]
+        if event.get("decision"):
+            yield event["decision"], "APPROVES", event["id"]
+        if event["kind"] == "Page":
+            for uid in sorted({row["id"] for row in event["rows"]}):
+                yield event["id"], "OBSERVED", "user/" + uid
+
+    def _read(self, db):
+        invalid = LiveError("Live store identity, evidence or action links failed validation.")
+        events, tip = [], self.store_id
+        nodes = {}
+        for row in db.execute("MATCH (n) RETURN labels(n) AS labels, properties(n) AS props"):
+            props = row["props"]
+            key = props.get("id")
+            if not key or key in nodes:
+                raise invalid
+            nodes[key] = (set(row["labels"]), dict(props))
+        meta = nodes.pop(self.store_id, None)
+        if not meta or meta[0] != {"LiveMeta"}:
+            raise invalid
+        edges = Counter()
+        accounts = set()
+        records = sorted((props["seq"], key) for key, (labels, props) in nodes.items()
+                         if "LiveRecord" in labels)
+        for i, (seq, key) in enumerate(records, 1):
+            labels, props = nodes.pop(key)
+            event = json.loads(props["body"])
+            if (seq != i or event["kind"] not in _LIVE_KINDS
+                    or labels != {"LiveRecord", "Live" + event["kind"]}
+                    or props != self._record(event, i, tip)):
+                raise invalid
+            events.append(event)
+            tip = props["hash"]
+            for edge in self._edges(event):
+                edges[edge] += 1
+                if edge[2].startswith("user/"):
+                    accounts.add(edge[2])
+        if meta[1] != {**self.meta, "tip": tip, "seq": len(records)}:
+            raise invalid
+        if set(nodes) != accounts:
+            raise invalid
+        for key, (labels, props) in nodes.items():
+            if labels != {"LiveAccount"} or props != {**self.source, "id": key, "user_id": key[5:]}:
+                raise invalid
+        for row in db.execute("MATCH (a)-[r]->(b) RETURN a.id AS a,b.id AS b,type(r) AS kind,"
+                              "properties(r) AS props"):
+            edge = (row["a"], row["kind"], row["b"])
+            if row["props"] != self.source or edges[edge] <= 0:
+                raise invalid
+            edges[edge] -= 1
+        if any(edges.values()):
+            raise invalid
+        return events, tip
+
+    def validate(self, db):
+        _, tip = self._read(db)
+        if tip != self.tip:
+            raise LiveError("Live journal changed since review. Review again.")
+
+    def validate_confirmation(self):
+        with _connect(self.path) as db:
+            self.validate(db)
+
+    def append(self, events):
+        tip = self.tip
+        with _connect(self.path, read_only=False) as db:
+            db.autocommit = False
+            try:
+                if any(e["kind"] == "Decision" or e.get("state", "").endswith("_intent") for e in events):
+                    self.validate(db)
+                current = db.execute("MATCH (m:LiveMeta) RETURN m.tip AS tip,m.seq AS seq").single()
+                if current != {"tip": tip, "seq": len(self.events)}:
+                    raise LiveError("The live journal changed. Review again.")
+                for seq, event in enumerate(events, len(self.events) + 1):
+                    kind = event["kind"]
+                    if kind not in _LIVE_KINDS:
+                        raise ValueError("Invalid live event kind.")
+                    props = self._record(event, seq, tip)
+                    db.execute(f"CREATE (n:LiveRecord:Live{kind}) SET n = $props", {"props": props})
+                    groups = {}
+                    for a, rel, b in self._edges(event):
+                        groups.setdefault(rel, []).append({"a": a, "b": b})
+                    for rel, links in groups.items():
+                        if rel in ("OBSERVED", "TARGETS"):
+                            db.execute("UNWIND $rows AS row MERGE (u:LiveAccount {id:row.b}) "
+                                       "SET u += $source, u.user_id = row.uid",
+                                       {"rows": [{**row, "uid": row["b"][5:]} for row in links],
+                                        "source": self.source})
+                        db.execute(f"UNWIND $rows AS row MATCH (a {{id:row.a}}), (b {{id:row.b}}) "
+                                   f"CREATE (a)-[r:{rel}]->(b) SET r = $source",
+                                   {"rows": links, "source": self.source})
+                    tip = props["hash"]
+                db.execute("MATCH (m:LiveMeta) SET m.tip=$tip,m.seq=$seq",
+                           {"tip": tip, "seq": len(self.events) + len(events)})
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        self.tip = tip
+        self.events.extend(events)

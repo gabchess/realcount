@@ -8,6 +8,7 @@ from typing import Annotated
 import typer
 
 from . import graph
+from .live_cli import app as live_app
 from .demo_data import DEFAULT_SEED
 from .graph import (DEFAULT_DATABASE, DemoStoreError, bios_store, build_demo, cluster_store, inspect_store,
                     protect_store, explain_account, read_report_inputs, score_store, search_bios, SEARCH_LIMIT)
@@ -16,6 +17,7 @@ from .report import build_report, render_text
 from .values import json_value
 
 app = typer.Typer(no_args_is_help=True, help="Build, score and inspect a synthetic follower graph.")
+app.add_typer(live_app, name="live")
 
 
 @app.command()
