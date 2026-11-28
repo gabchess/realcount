@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+.env
+.env.*
+*.pem
+*.key
+data/live/
+*.lease
+*.lock
+.realcount-*/
+*.rl
+!data/realcount-demo.rl

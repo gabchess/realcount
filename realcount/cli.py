@@ -1,0 +1,48 @@
+"""Commands for the offline synthetic graph slice."""
+
+import json
+from pathlib import Path
+from time import perf_counter
+from typing import Annotated
+
+import typer
+
+from .demo_data import DEFAULT_SEED
+from .graph import DEFAULT_DATABASE, DemoStoreError, build_demo, inspect_store
+
+app = typer.Typer(no_args_is_help=True, help="Build and inspect a synthetic follower graph.")
+
+
+@app.command()
+def demo(
+    database: Annotated[Path, typer.Option("--database", "-d", help="Synthetic .rl destination.")] = DEFAULT_DATABASE,
+    seed: Annotated[int, typer.Option(min=0, max=2**63 - 1)] = DEFAULT_SEED,
+    rebuild: Annotated[bool, typer.Option(help="Replace only an identified synthetic demo.")] = False,
+) -> None:
+    """Create 2,000 synthetic followers or reuse the same demo."""
+    started = perf_counter()
+    try:
+        result = build_demo(database, seed=seed, rebuild=rebuild)
+    except (DemoStoreError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps({"action": result.action, "database": str(result.path),
+                          "followers": result.followers, "seed": result.seed,
+                          "logical_digest": result.digest,
+                          "elapsed_seconds": round(perf_counter() - started, 3)}, indent=2))
+
+
+@app.command("inspect")
+def inspect_command(
+    database: Annotated[Path, typer.Option("--database", "-d")] = DEFAULT_DATABASE,
+) -> None:
+    """Print fixture counts and graph relationships from a read-only connection."""
+    try:
+        typer.echo(json.dumps(inspect_store(database), indent=2, sort_keys=True))
+    except (DemoStoreError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
+if __name__ == "__main__":
+    app()
