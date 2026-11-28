@@ -115,7 +115,7 @@ The default graph yields 1,185 qualifying pairs. The largest ring has 40 followe
 
 A store without group analysis shows groups as uncomputed. The score and both read commands check source paths and managed outputs against `ProtectionMeta` and, when present, `ClusterMeta`.
 
-Follow the full refresh sequence in [Setup and run](#setup-and-run) for an older store, a change in followers or an edit that affects both groups and protection. For a shared-feature edit alone, skip `protect`. For protection evidence alone, start at `protect`. Finish each refresh with `score` on the same database.
+Use the full refresh in [Setup and run](#setup-and-run) for an older store or a change in followers. Edits that affect both groups and protection also need the full sequence. Skip `protect` if you changed only shared features. A refresh starts at `protect` when the edits affect only protection evidence. Finish each refresh with `score` on the same database.
 
 Each command commits its own transaction. A failure rolls back that command's writes. Earlier commits still apply. Protection refresh preserves annotations on records it updates. If retiring a record would discard an annotation, an additional label or an external reference, the error identifies the record so you can move the independent data.
 
