@@ -128,7 +128,7 @@ python3 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-`demo` scores and clusters a new or existing fixture graph. Its JSON includes elapsed seconds and metadata for each analysis. A fresh clone includes the analyzed default store. `inspect` prints follower and fixture counts. The application disables Relate telemetry before opening a database. macOS and Linux execution has not been verified.
+`demo` scores and clusters a new or existing fixture graph. The JSON output gives elapsed seconds and metadata for each analysis. A fresh clone contains the analyzed default store. `inspect` prints follower and fixture counts. The application disables Relate telemetry before opening a database. macOS and Linux execution has not been verified.
 
 To refresh scores or read machine-readable results:
 
