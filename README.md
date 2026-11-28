@@ -127,7 +127,7 @@ The default graph yields 1,185 qualifying pairs. The largest ring has 40 followe
 
 A store without group analysis shows groups as uncomputed. Before scoring, `score` checks source paths and managed protection records. It also verifies saved bio evidence and group results when present. Both `report` and `explain` run the same checks.
 
-Run the full refresh after a bio edit or a follower change. Older stores also need the full refresh. Reuse your original `--database` argument for every command. For a protection-only change, run `protect` followed by `score`.
+After a bio edit or follower change, run `bios`, `cluster`, `protect` and `score` in order. Older stores need the same sequence. If you changed only avatar, cohort, follow-wave or handle-pattern links, run `cluster` then `score`. Protection-only edits need `protect` followed by `score`. Reuse your original `--database` argument for every command.
 
 Each command commits its own transaction. A failure rolls back that command's writes and leaves earlier commits in place. Bio and protection refreshes preserve annotations on retained records. They stop if retiring a record would discard an extra property or label. An external reference to that record also blocks retirement. The error identifies the record so you can move the independent data.
 

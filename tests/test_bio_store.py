@@ -1,4 +1,8 @@
 import json
+import os
+import subprocess
+import sysconfig
+from pathlib import Path
 
 import pytest
 import relate
@@ -38,6 +42,27 @@ def audit(tmp_path):
 
 def invoke(path, *args):
     return CliRunner().invoke(app, [*args, "--database", str(path)])
+
+
+@pytest.fixture(scope="module")
+def bio_consumers():
+    cli = Path(sysconfig.get_path("scripts")) / ("realcount.exe" if os.name == "nt" else "realcount")
+    help_text = subprocess.run(
+        [cli, "--help"], env={**os.environ, "TYPER_USE_RICH": "0"},
+        capture_output=True, text=True, check=True,
+    ).stdout
+    command_section = help_text.partition("\nCommands:\n")[2]
+    commands = [line.split()[0] for line in command_section.splitlines() if line.strip()]
+    independent = {
+        "demo",     # Builds or refreshes the entire demo.
+        "inspect",  # Reads raw fixture counts.
+        "bios",     # Repairs stale bio evidence.
+        "protect",  # Uses protection observations independently of bio evidence.
+    }
+    arguments = {"explain": ("a",), "search-bios": ("water",)}
+    consumers = [(name, *arguments.get(name, ())) for name in commands if name not in independent]
+    assert consumers, f"No bio consumers found in realcount --help:\n{help_text}"
+    return consumers
 
 
 def test_bios_uses_observations_and_preserves_distinct_coverage(audit):
@@ -109,12 +134,12 @@ def test_demo_records_computed_follower_templates_and_reports_coverage(tmp_path)
     "MATCH (t:Template) SET t.min_similarity=0",
     "MATCH (m:BioAnalysis) DELETE m",
 ])
-def test_stale_bio_consumers_report_complete_recovery_without_writes(audit, mutation):
+def test_stale_bio_consumers_report_complete_recovery_without_writes(audit, mutation, bio_consumers):
     for args in (("bios",), ("cluster",), ("protect",), ("score",)):
         assert invoke(audit, *args).exit_code == 0
     change(audit, mutation)
     before = audit.read_bytes()
-    for args in (("cluster",), ("score",), ("report",), ("explain", "a"), ("search-bios", "water")):
+    for args in bio_consumers:
         result = invoke(audit, *args)
         assert result.exit_code == 1, result.output
         for command in ("bios", "cluster", "protect", "score"):
