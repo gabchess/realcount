@@ -6,7 +6,7 @@ Inspect follower signals and supporting observations for 2,000 synthetic account
 
 `demo` builds a follower graph offline and scores observed profile fields. `report` shows the share of followers in each tier and gives examples. It counts followers with unknown activity.
 
-Use `explain` to see why a follower received a flag or qualified for protection. For a follower in a look-alike group, it also shows the features shared with peers. RealCount cannot remove followers.
+Use `explain` to see why a follower received a flag or qualified for protection. For a follower in a look-alike group, it also shows the features shared with peers. The optional live CLI shows exact follower IDs for your X account. You can authorize a paced block followed by an unblock. [Live setup, costs and recovery](docs/live-mode.md)
 
 `ui` opens a local dashboard with tier percentages and group members. Each account has an evidence view with protection receipts. In Review, you can select individual followers and simulate a block followed by an unblock.
 
@@ -254,7 +254,7 @@ Eligible accounts appear first. Alongside dormant and low-signal accounts, the p
 
 Pass one or more exact IDs from the same page to `approve`. The token identifies the owner, file, evidence and queue you reviewed. If any of them changes, run `plan` again. Saving a fresh selection retires pending approvals based on earlier evidence. You can still inspect those decisions in the history.
 
-`execute` simulates the approved queue in one transaction by default and reports zero real removals. A repeat run skips completed actions. The command rejects `--confirm` and `--live` because this build never signs in to X or writes to it. Simulations have no pacing or daily limit. Page size controls only how many accounts you see.
+`execute` simulates the approved queue in one transaction by default and reports zero real removals. A repeat run skips completed actions. The simulation command rejects `--confirm` and `--live`. Simulations have no pacing or daily limit. Page size controls only how many accounts you see.
 
 Open the same file in the dashboard with this command.
 
@@ -306,6 +306,6 @@ The hook scans staged changes for secrets and refuses commits if gitleaks is una
 
 `data/realcount-demo.rl` is the committed synthetic store. Every node and relationship carries `synthetic: true` and `provenance: realcount.synthetic.v1`. The seed and schema version live on the `DemoMeta` node alongside a digest of the logical generator inputs. For the current scoring inputs and result digests, read `AnalysisMeta`. Each `FLAGGED.evidence` property is a JSON string containing the supporting observations.
 
-The same seed reproduces the logical data. Database bytes can differ between builds. Synthetic identifiers are labels only. The generator uses only synthetic account data, including local names and avatars. It never fetches a profile URL. Git ignores `data/live/`, which is reserved for future live data support.
+The same seed reproduces the logical data. Database bytes can differ between builds. Synthetic identifiers are labels only. The generator uses only synthetic account data, including local names and avatars. It never fetches a profile URL. Optional live commands store private data under `.realcount/data/live/` in the current user's home directory. [Owner storage and recovery](docs/live-mode.md)
 
 Licensed under Apache-2.0. See [LICENSE](LICENSE).
