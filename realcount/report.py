@@ -1,24 +1,28 @@
 """Read-only report presentation for a verified persisted analysis."""
 
 from dataclasses import asdict
+import json
 
+from . import protection
 from .rings import Analysis
 from .signals import BY_CODE, SIGNALS, ScoredAccount
 
-TIERS = {"protected": "Protected by existing graph evidence", "low_signal": "Low-signal",
+TIERS = {"protected": "Protected by graph evidence", "ring": "Look-alike group", "low_signal": "Low-signal",
          "dormant": "Dormant", "healthy": "Healthy / below threshold"}
 LIMITS = (
-    "One point per signal; low-signal requires 2 points across at least 2 measured attributes.",
+    "Each profile signal contributes one point. Low-signal requires 2 points across at least 2 measured attributes.",
+    "The ring_member flag records structural evidence with weight zero. Group membership takes precedence over profile scores.",
     "The transparent heuristic scores have no calibrated confidence or probability interpretation.",
     "Healthy / below threshold means no review-level combination; it does not prove human identity or activity.",
     "Lexicon matches observe phrases, without judging intent or policy violations.",
-    "Protection rules are not yet computed. Existing PROTECTED_BY edges take precedence.",
+    "Any PROTECTED_BY evidence takes precedence over group membership and profile flags.",
     "Flags provide reasons to inspect. They do not authorize removal.",
 )
 
 
 def _example(account: ScoredAccount) -> dict[str, object]:
     observed = asdict(account.observation)
+    observed["protection"] = [json.loads(raw)["rule"].get("code") for raw in account.observation.protection]
     return {"id": account.observation.id, "username": account.observation.username,
             "score": account.score, "tier": account.tier, "activity": account.activity,
             "reasons": [{"code": f.code, "label": BY_CODE[f.code].label, "evidence": f.evidence}
@@ -51,6 +55,16 @@ def build_report(accounts: tuple[ScoredAccount, ...], metadata: dict[str, object
                 "percent": round(len(members) * 100 / denominator, 2) if denominator else 0.0,
                 "examples": [_example(a) for a in members[:3]]}
 
+    rule_counts = dict.fromkeys(protection.RULES, 0)
+    for account in ordered:
+        codes = set()
+        for raw in account.observation.protection:
+            proof = json.loads(raw)
+            if proof["edge"].get("managed_by") == protection.OWNER:
+                codes.add(proof["rule"]["code"])
+        for code in codes:
+            rule_counts[code] += 1
+
     return {"metadata": metadata,
             "tiers": {code: {"label": label, **group([a for a in ordered if a.tier == code])}
                       for code, label in TIERS.items()},
@@ -59,7 +73,7 @@ def build_report(accounts: tuple[ScoredAccount, ...], metadata: dict[str, object
                         for s in SIGNALS},
             "unknown_activity": group([a for a in ordered if a.activity == "unknown"]),
             "limits": list(LIMITS), "rings": _group_coverage(clusters, ordered) if clusters else "not computed",
-            "protection_rules": "not computed"}
+            "protection_rules": {"status": "computed", "counts": rule_counts}}
 
 
 def render_text(report: dict) -> str:
@@ -74,7 +88,7 @@ def render_text(report: dict) -> str:
         for example in group["examples"]:
             reasons = "; ".join(f"{r['label']}: {r['evidence']}" for r in example["reasons"])
             if example["tier"] == "protected":
-                reasons = f"PROTECTED_BY: {example['observed']['protection']}; " + reasons
+                reasons = "PROTECTED_BY: " + ", ".join(map(str, example["observed"]["protection"])) + "; " + reasons
             if not reasons or example["activity"] == "unknown":
                 observed = example["observed"]
                 reasons += f"; observed posts={observed['posts']}, last_post_at={observed['last_post_at']}, activity={example['activity']}"
@@ -92,7 +106,7 @@ def render_text(report: dict) -> str:
     if isinstance(rings, dict):
         lines.extend(["", f"Look-alike groups: {rings['group_count']}. "
                       f"{rings['account_count']} distinct followers ({rings['percent']:.2f}%). "
-                      "Group membership overlaps the base tiers."])
+                      "Coverage includes protected members."])
         for ring in rings["groups"]:
             examples = ", ".join(f"@{a['username'] or a['id']}" for a in ring["examples"])
             lines.append(f"  {ring['id']}: {ring['size']} members, including {examples}.")
@@ -103,5 +117,8 @@ def render_text(report: dict) -> str:
         lines.append("FollowWave values identify synthetic observation buckets.")
     else:
         lines.extend(["", "Look-alike groups have not been computed."])
+    lines.append("Protection rules (accounts can qualify for several):")
+    for code, count in report["protection_rules"]["counts"].items():
+        lines.append(f"  {code}: {count}")
     lines.extend(["", *report["limits"]])
     return "\n".join(lines)

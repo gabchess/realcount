@@ -9,7 +9,8 @@ import typer
 
 from .demo_data import DEFAULT_SEED
 from .graph import (DEFAULT_DATABASE, DemoStoreError, build_demo, cluster_store, inspect_store,
-                    read_report_inputs, score_store)
+                    protect_store, explain_account, read_report_inputs, score_store)
+from .explain import render_explanation
 from .report import build_report, render_text
 
 app = typer.Typer(no_args_is_help=True, help="Build, score and inspect a synthetic follower graph.")
@@ -25,15 +26,16 @@ def demo(
     started = perf_counter()
     try:
         result = build_demo(database, seed=seed, rebuild=rebuild)
-        analysis = score_store(database)
         clusters = cluster_store(database)
+        protection = protect_store(database)
+        analysis = score_store(database)
     except (DemoStoreError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
     typer.echo(json.dumps({"action": result.action, "database": str(result.path),
                           "followers": result.followers, "seed": result.seed,
                           "logical_digest": result.digest,
-                          "analysis": analysis, "clusters": clusters,
+                          "analysis": analysis, "clusters": clusters, "protection": protection,
                           "elapsed_seconds": round(perf_counter() - started, 3)}, indent=2))
 
 
@@ -53,7 +55,7 @@ def inspect_command(
 def score(
     database: Annotated[Path, typer.Option("--database", "-d")] = DEFAULT_DATABASE,
 ) -> None:
-    """Persist base signals and tiers for current synthetic followers."""
+    """Score current followers after refreshing protection and groups."""
     started = perf_counter()
     try:
         result = score_store(database)
@@ -70,6 +72,39 @@ def cluster(
     """Find look-alike groups using shared graph neighbors."""
     try:
         typer.echo(json.dumps(cluster_store(database), indent=2))
+    except (DemoStoreError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
+@app.command()
+def protect(
+    database: Annotated[Path, typer.Option("--database", "-d")] = DEFAULT_DATABASE,
+    json_output: Annotated[bool, typer.Option("--json/--text", help="Choose JSON or a short summary.")] = True,
+) -> None:
+    """Record protection from badge observations and graph paths."""
+    try:
+        result = protect_store(database)
+        if json_output:
+            typer.echo(json.dumps(result, indent=2))
+        else:
+            typer.echo(f"Computed rules cover {result['account_count']} follower(s) with "
+                       f"{result['reason_count']} protection reason(s) as of {result['as_of']}.")
+    except (DemoStoreError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
+@app.command()
+def explain(
+    identity: Annotated[str, typer.Argument(help="Current follower's @username or exact account id.")],
+    database: Annotated[Path, typer.Option("--database", "-d")] = DEFAULT_DATABASE,
+    json_output: Annotated[bool, typer.Option("--json", help="Print machine-readable JSON.")] = False,
+) -> None:
+    """Show why a follower received its tier, including missing observations."""
+    try:
+        result = explain_account(database, identity)
+        typer.echo(json.dumps(result, indent=2, sort_keys=True) if json_output else render_explanation(result))
     except (DemoStoreError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc

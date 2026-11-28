@@ -1,0 +1,204 @@
+import json
+
+import pytest
+from typer.testing import CliRunner
+
+from realcount import graph
+from realcount.cli import app
+from realcount.demo_data import SCHEMA_VERSION, SOURCE
+
+
+def change(path, query, **params):
+    with graph._connect(path, read_only=False) as db:
+        db.execute(query, {"tag": {"synthetic": True, "provenance": SOURCE}, **params})
+
+
+def run(path, command, *args):
+    return CliRunner().invoke(app, [command, *args, "--database", str(path)])
+
+
+def output(path, command, *args):
+    result = run(path, command, *args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    return json.loads(result.output)
+
+
+@pytest.fixture
+def audit(tmp_path):
+    path = tmp_path / "audit.rl"
+    change(path, "CREATE (d:DemoMeta) SET d=$tag, d.id=$source, d.schema_version=$version, "
+           "d.reference_time='2026-11-28T12:00:00Z' CREATE (m:Me {id:'synthetic-me'}) SET m += $tag "
+           "WITH m UNWIND ['a','b','c','d','e'] AS id CREATE (a:Account {id:id,username:id}) "
+           "SET a += $tag, a.engaged=true, a.mutual=true, a.allowlisted=true, a.protected=true, "
+           "a.verified='true', a.bio='', a.default_avatar=true, a.created_at='2010-01-01T00:00:00Z' "
+           "CREATE (a)-[f:FOLLOWS]->(m) SET f=$tag", source=SOURCE, version=SCHEMA_VERSION)
+    change(path, "CREATE (v:Avatar {hash:'hash'}) SET v += $tag CREATE (c:Cohort {week:'week'}) "
+           "SET c += $tag WITH v,c MATCH (a:Account) CREATE (a)-[h:HAS_AVATAR]->(v), "
+           "(a)-[w:CREATED_IN]->(c) SET h=$tag,w=$tag")
+    change(path, "MATCH (m:Me),(a:Account {id:'a'}) CREATE (p:Post {id:'old',created_at:'2011-01-01T00:00:00Z'}) "
+           "SET p += $tag CREATE (m)-[w:AUTHORED]->(p),(a)-[e:ENGAGED]->(p),(m)-[f:FOLLOWS]->(a) "
+           "SET w=$tag,e=$tag,e.kind='like',e.at='2011-01-02T00:00:00Z',f=$tag,a.verified=true "
+           "CREATE (l:Allowlist {id:'keepers'}) SET l += $tag CREATE (l)-[i:INCLUDES]->(a) SET i=$tag")
+    return path
+
+
+def test_four_graph_rules_protect_one_member_and_preserve_all_flags(audit):
+    output(audit, "cluster")
+    # The old scorer ignores graph protection and group membership.
+    run(audit, "protect")
+    output(audit, "score")
+    report = output(audit, "report", "--json")
+    assert report["tiers"]["protected"]["count"] == 1
+    assert report["tiers"]["ring"]["count"] == 4
+    assert report["signals"]["ring_member"]["count"] == 5
+    before = audit.read_bytes()
+    explanation = output(audit, "explain", "@a", "--json")
+    assert {p["code"] for p in explanation["protection"]} == {"engaged","verified","mutual","allowlist"}
+    assert {f["code"] for f in explanation["flags"]} == {"empty_bio","default_avatar","ring_member"}
+    assert len(explanation["memberships"]) == 1 and len(explanation["shared_neighbors"]) == 4
+    assert "2011-01-02" in run(audit, "explain", "a").output
+    assert output(audit, "protect")["action"] == "unchanged"
+    assert audit.read_bytes() == before
+
+
+@pytest.mark.parametrize(("field","invalid"), [
+    ("kind", "click"), ("at", None), ("at", "2027-01-01T00:00:00Z"),
+    ("at","2010-06-01T00:00:00Z"), ("at","2009-12-30T00:00:00Z"), ("at",7)])
+def test_invalid_events_are_explained_and_never_protect(audit, field, invalid):
+    change(audit, f"MATCH ()-[e:ENGAGED]->() SET e.{field}=$value", value=invalid)
+    output(audit, "protect")
+    output(audit, "score")
+    explanation = output(audit, "explain", "a", "--json")
+    assert "engaged" not in {p["code"] for p in explanation["protection"]}
+    assert any("ENGAGED" in str(m) for m in explanation["missing_evidence"])
+    assert not output(audit, "explain", "b", "--json")["protection"]
+
+
+def test_changed_or_deleted_proof_refuses_reads_until_repaired(audit):
+    output(audit, "protect")
+    output(audit, "score")
+    for query in ("MATCH ()-[e:ENGAGED]->() SET e.kind='reply'",
+                  "MATCH ()-[p:PROTECTED_BY]->(:Rule {code:'engaged'}) SET p.evidence='[]'",
+                  "MATCH (m:ProtectionMeta) DELETE m"):
+        change(audit, query)
+        before = audit.read_bytes()
+        for command in (["score"], ["report"], ["explain","@a"]):
+            result = run(audit, *command)
+            assert result.exit_code == 1 and "realcount protect" in result.output
+        assert before == audit.read_bytes()
+        output(audit, "protect")
+        output(audit, "score")
+
+
+def test_ambiguous_username_and_missing_identity_fail_cleanly(audit):
+    change(audit, "MATCH (a:Account {id:'b'}) SET a.username='A'")
+    output(audit, "protect")
+    output(audit, "score")
+    assert "ambiguous" in run(audit, "explain", "@a").output.lower()
+    assert "no current follower" in run(audit, "explain", "@missing").output.lower()
+    assert output(audit, "explain", "b", "--json")["id"] == "b"
+
+
+def test_duplicate_paths_do_not_truncate_distinct_observations(audit):
+    change(audit, "MATCH (a:Account {id:'a'})-[e:ENGAGED]->(p:Post)<-[:AUTHORED]-(m:Me) "
+           "CREATE (a)-[dup:ENGAGED]->(p),(m)-[w:AUTHORED]->(p) SET dup=properties(e),w=$tag")
+    change(audit, "MATCH (a:Account {id:'a'}),(m:Me) UNWIND $ids AS id CREATE (p:Post {id:id}) "
+           "SET p += $tag CREATE (m)-[w:AUTHORED]->(p),(a)-[e:ENGAGED]->(p) "
+           "SET w=$tag,e=$tag,e.kind='reply',e.at='2012-01-01T00:00:00Z'", ids=list(range(120)))
+    output(audit, "protect")
+    output(audit, "score")
+    reasons = output(audit, "explain", "a", "--json")["protection"]
+    events = next(r["evidence"] for r in reasons if r["code"] == "engaged")
+    assert len(events) == 121
+    assert {e["post"] for e in events} == {"old", *range(120)}
+
+
+def test_only_owner_authorship_protects_and_only_current_followers_receive_rules(audit):
+    change(audit, "MATCH (:Me)-[w:AUTHORED]->(p:Post) DELETE w CREATE (other:Account {id:'other'}) "
+           "SET other += $tag CREATE (other)-[foreign:AUTHORED]->(p) SET foreign=$tag")
+    output(audit, "protect")
+    output(audit, "score")
+    first = output(audit, "explain", "a", "--json")
+    assert "engaged" not in {r["code"] for r in first["protection"]}
+    assert any("AUTHORED" in issue["reason"] for issue in first["missing_evidence"])
+    change(audit, "MATCH (a:Account {id:'a'})-[f:FOLLOWS]->(:Me) DELETE f")
+    assert output(audit, "protect")["account_count"] == 0
+    with graph._connect(audit) as db:
+        assert db.execute("MATCH ()-[p:PROTECTED_BY]->() RETURN count(p) AS n").single()["n"] == 0
+
+
+def test_external_protection_and_uncomputed_membership(audit):
+    change(audit, "MATCH (b:Account {id:'b'}) CREATE (x:Future {code:17}),(r:Ring {id:'outside'}) "
+           "SET x += $tag,r += $tag CREATE (b)-[p:PROTECTED_BY]->(x),(b)-[f:MEMBER_OF]->(r) "
+           "SET p=$tag,p.note='manual keep',f=$tag,b.username=7")
+    output(audit, "protect")
+    output(audit, "score")
+    record = output(audit, "explain", "b", "--json")
+    assert record["tier"] == "protected" and record["protection"][0]["code"] == 17
+    assert record["protection"][0]["evidence"]["note"] == "manual keep"
+    assert record["username"] == 7 and "@7" in run(audit, "explain", "b").output
+    assert record["groups_status"] == "not computed" and not record["memberships"]
+    assert {f["code"] for f in record["flags"]} == {"empty_bio", "default_avatar"}
+    change(audit, "MATCH (b:Account {id:'b'}) SET b.verified=true")
+    output(audit, "protect")
+    output(audit, "score")
+    assert len(output(audit, "explain", "b", "--json")["protection"]) == 2
+
+
+def test_protect_rejects_foreign_reference_to_obsolete_record(audit):
+    output(audit, "protect")
+    change(audit, "MATCH (r:Rule {code:'mutual'}) SET r.code='obsolete' "
+           "CREATE (x:Decision) SET x=$tag CREATE (x)-[t:TARGETS]->(r) SET t=$tag")
+    result = run(audit, "protect")
+    assert result.exit_code == 1 and "external reference" in result.output
+    with graph._connect(audit) as db:
+        assert db.execute("MATCH (:Decision)-[:TARGETS]->(:Rule {code:'obsolete'}) "
+                          "RETURN count(*) AS n").single()["n"] == 1
+
+
+def test_protect_rollback_after_writes(audit, monkeypatch):
+    output(audit, "protect")
+    change(audit, "MATCH (a:Account {id:'a'}) SET a.verified=false")
+    original = graph._persist_protection
+    def fail(*args):
+        original(*args)
+        raise RuntimeError("test rollback")
+    monkeypatch.setattr(graph, "_persist_protection", fail)
+    with pytest.raises(RuntimeError, match="test rollback"):
+        graph.protect_store(audit)
+    with graph._connect(audit) as db:
+        assert db.execute("MATCH (:Account)-[:PROTECTED_BY]->(:Rule {code:'verified'}) "
+                          "RETURN count(*) AS n").single()["n"] == 1
+
+
+def test_protect_explicit_text_and_json_formats(audit):
+    result = run(audit, "protect", "--text")
+    assert result.exit_code == 0 and "1 follower" in result.output
+    assert output(audit, "protect", "--json")["reason_count"] == 4
+
+
+def test_refresh_retains_unaffected_edge_and_checks_typed_endpoints(audit):
+    output(audit, "protect")
+    output(audit, "score")
+    lookup = "MATCH (:Account {id:'a'})-[p:PROTECTED_BY]->(:Rule {code:'mutual'}) RETURN elementId(p) AS id"
+    with graph._connect(audit) as db:
+        original = db.execute(lookup).single()["id"]
+    change(audit, "MATCH (a:Account)-[p:PROTECTED_BY]->(:Rule {code:'engaged'}) "
+           "CREATE (r:WrongTarget {code:'engaged'}) SET r += $tag, r.managed_by='realcount.protection' "
+           "CREATE (a)-[q:PROTECTED_BY]->(r) SET q=properties(p) DELETE p")
+    assert run(audit, "report").exit_code == 1
+    output(audit, "protect")
+    with graph._connect(audit) as db:
+        assert db.execute(lookup).single()["id"] == original
+        assert db.execute("MATCH (:Account)-[:PROTECTED_BY]->(:WrongTarget) RETURN count(*) AS n").single()["n"] == 0
+
+
+def test_unique_owner_and_boolean_badge_required(audit):
+    change(audit, "MATCH (a:Account {id:'b'}) SET a.verified=1")
+    output(audit, "protect")
+    output(audit, "score")
+    result = output(audit, "explain", "b", "--json")
+    assert type(result["observations"]["verified"]) is int and not result["protection"]
+    change(audit, "CREATE (other:Me {id:'second'}) SET other += $tag")
+    for command in (["protect"], ["score"], ["explain", "a"]):
+        assert "exactly one" in run(audit, *command).output

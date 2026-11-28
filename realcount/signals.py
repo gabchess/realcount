@@ -7,12 +7,12 @@ import json
 import re
 from typing import Literal, Mapping
 
-SCORING_VERSION = "base-signals-v1"
+SCORING_VERSION = "follower-tiers-v2"
 MANAGED_BY = "realcount.signals"
 THRESHOLD = 2
 MIN_DIMENSIONS = 2
 LEXICON = ("giveaway", "dm for promo", "crypto signals", "onlyfans")
-Tier = Literal["protected", "low_signal", "dormant", "healthy"]
+Tier = Literal["protected", "ring", "low_signal", "dormant", "healthy"]
 
 
 @dataclass(frozen=True)
@@ -32,6 +32,7 @@ SIGNALS = (
     Signal("digit_handle", "Letters followed by 6+ digits", "Observed handle matches ASCII letters followed by at least six digits.", "handle"),
     Signal("follow_farm", "High following-to-follower ratio", "Following > 2000 with followers < 50, or following/followers > 40.", "follow_counts"),
     Signal("brand_new", "Account younger than 30 days", "Observed account age is nonnegative and strictly less than 30 days.", "age"),
+    Signal("ring_member", "Part of a look-alike group", "Verified membership in a computed group of at least five followers.", "structure"),
 )
 BY_CODE = {signal.code: signal for signal in SIGNALS}
 
@@ -48,17 +49,18 @@ class Observation:
     default_avatar: object = None
     last_post_at: object = None
     protection: tuple[str, ...] = ()
+    memberships: tuple[str, ...] = ()
 
     @classmethod
     def from_properties(cls, properties: Mapping[str, object],
-                        protection: tuple[str, ...] = ()) -> "Observation":
+                        protection: tuple[str, ...] = (), memberships: tuple[str, ...] = ()) -> "Observation":
         identity = properties.get("id")
         if not isinstance(identity, str) or not identity:
             raise ValueError("Every follower must have a nonempty string id.")
         fields = ("username", "bio", "created_at", "followers", "following",
                   "posts", "default_avatar", "last_post_at")
         return cls(identity, **{name: properties.get(name) for name in fields},
-                   protection=tuple(sorted(protection)))
+                   protection=tuple(sorted(protection)), memberships=tuple(sorted(memberships)))
 
 
 @dataclass(frozen=True)
@@ -152,10 +154,15 @@ def score_account(account: Observation, as_of: datetime) -> ScoredAccount:
     tier: Tier = "healthy"
     if account.protection:
         tier = "protected"
+    elif account.memberships:
+        tier = "ring"
     elif score >= THRESHOLD and len(dimensions) >= MIN_DIMENSIONS:
         tier = "low_signal"
     elif dimensions == ("activity",):
         tier = "dormant"
+    if account.memberships:
+        flags.append(Flag("ring_member", 0, {"rings": list(account.memberships),
+                                             "path": "(Account)-[:MEMBER_OF]->(Ring)"}))
     return ScoredAccount(account, tuple(flags), score, dimensions, tier, activity)
 
 

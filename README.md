@@ -6,13 +6,13 @@ Inspect follower signals and supporting observations for 2,000 synthetic account
 
 RealCount is an audience review prototype for creators who want to inspect follower relationships. The offline demo scores observed profile fields and stores the reasons in a queryable graph. Its report shows percentages and examples, including accounts with unknown activity.
 
-Run `demo` for a scored graph with look-alike groups. Use `report` to see which observations support a score or connect a group. Protection rules and X integration are future work. RealCount cannot remove followers.
+Run `demo` to build the graph and `report` to see how its followers are classified. Use `explain` on a follower to inspect the flags, group memberships and reasons for protection. The demo runs offline. RealCount cannot remove followers.
 
 ## How it uses Relate
 
 - Mode: single file.
 - Why this mode: the committed demo can be opened locally without a database server or account.
-- What the graph models: `Me` and `Account` nodes, follower edges, shared `Avatar` and `Cohort` features, synthetic `FollowWave` buckets, `Pattern` and `Template` fixtures, creator posts, engagement, an allowlist and two snapshots. Scoring adds eight `Signal` definitions, `FLAGGED` edges with weights and observed evidence, account scores and an `AnalysisMeta` record.
+- What the graph models: `Me` and `Account` nodes, follower edges, shared `Avatar` and `Cohort` features, synthetic `FollowWave` buckets, `Pattern` and `Template` fixtures, creator posts, engagement, an allowlist and two snapshots. Each `FLAGGED` edge links a follower to a `Signal` and records its weight and evidence. A `PROTECTED_BY` edge links a follower to a `Rule`.
 
 ### Fixture composition
 
@@ -28,7 +28,7 @@ The seed is `20261128`; the reference time is frozen at `2026-11-28T12:00:00Z`.
 
 The active cohort fills the remainder. Engagement overlaps these cohorts: 60 accounts each engage with four synthetic creator posts. Five of those fans belong to the planted avatar group. The graph also has 20 mutuals and 12 verified fixtures. An allowlist includes 8 accounts.
 
-Twenty low-signal singles have unknown last-post data. Their dates stay null. The generator records the planted groups in fixture properties. Group detection reads feature edges independently of those labels. Protection rules remain uncomputed.
+Twenty low-signal singles have unknown last-post data. Their dates stay null. The generator records the planted groups in fixture properties. Group detection reads feature edges independently of those labels.
 
 Ordinary fixtures have unique avatar and observation-bucket identifiers. Generic handles and ordinary bios have no shared `Pattern` or `Template` nodes. A `FollowWave` identifies a synthetic observation bucket. The previous snapshot contains 1,900 accounts, and the current snapshot contains all 2,000.
 
@@ -38,7 +38,7 @@ The application uses parameterized Cypher, batched writes in a transaction, a un
 
 ### Scoring rules
 
-`base-signals-v1` assigns one point per observed signal. The threshold is 2 points across at least 2 distinct measured attributes. These are transparent heuristic choices, with no calibrated confidence or probability interpretation.
+`follower-tiers-v2` assigns one point per profile signal. The threshold is 2 points across at least 2 distinct measured attributes. These are heuristic scores with no calibrated confidence or probability interpretation.
 
 | Code | Report label | Observed rule | Attribute |
 | --- | --- | --- | --- |
@@ -50,8 +50,9 @@ The application uses parameterized Cypher, batched writes in a transaction, a un
 | `digit_handle` | Letters followed by 6+ digits | `username` matches `[A-Za-z]+[0-9]{6,}` in full | Handle |
 | `follow_farm` | High following-to-follower ratio | `following > 2000` and `followers < 50`, or `following / followers > 40` | Follow counts |
 | `brand_new` | Account younger than 30 days | Account age is at least zero and strictly less than 30 days | Creation date |
+| `ring_member` | Part of a look-alike group | Membership in a computed group of at least five followers | Structure (zero points) |
 
-Phrase matching records the literal bio and matching phrases. A match does not establish promotional intent or a policy violation. Shared bio templates and ring membership are not scored yet.
+Phrase matching records the literal bio and matching phrases. A match does not establish promotional intent or a policy violation. Template edges are synthetic fixtures. The structural flag records all computed memberships and contributes zero points to the profile score.
 
 The clock comes from `DemoMeta.reference_time`, which is `2026-11-28T12:00:00Z` in the default demo. There is no wall-clock fallback or date override. Exactly 90 days is outside the dormant rule; exactly 30 days is outside the new-account rule. Timestamps must include a timezone. Missing, malformed, future or pre-creation last-post dates mean unknown activity. An observed zero post count takes precedence over a last-post date, so these two activity signals never double-count.
 
@@ -59,12 +60,28 @@ Counts must be nonnegative integers. Missing counts, strings, booleans and fract
 
 Tier precedence is:
 
-1. Protected when a `PROTECTED_BY` edge already exists. The scorer preserves it and its evidence. It does not infer protection from fixture labels or from `protected`, which describes a private profile.
-2. Low-signal when the score reaches 2 across at least 2 attributes.
-3. Dormant when the only signal concerns activity.
-4. Healthy / below threshold for the remaining accounts. This means no review-level combination; it proves neither human identity nor activity.
+1. Protected when any `PROTECTED_BY` edge exists, including an externally supplied reason.
+2. Ring when the follower belongs to a verified computed group.
+3. Low-signal when the profile score reaches 2 across at least 2 attributes.
+4. Dormant when the only signal concerns activity.
+5. Healthy / below threshold for the remaining accounts. This tier proves neither human identity nor activity.
 
 Every flag gives a reason to inspect. No score grants permission to remove an account.
+
+### Protection and explanations
+
+`protect` checks current followers of the synthetic owner and records each qualifying reason separately. Protection keeps every flag and group path available for inspection.
+
+| Rule | Qualifying evidence |
+| --- | --- |
+| Engaged | The follower liked, replied to or reposted a `Post` linked to the owner by `AUTHORED`. The engagement has a valid timestamp by the audit date. When a creation timestamp is supplied for the post or follower, it must be valid and at or before the engagement. There is no recency cutoff. |
+| Mutual | The owner has a reverse `FOLLOWS` edge to the current follower. |
+| Verified | The observed `Account.verified` value is the boolean `true`. |
+| Allowlist | An `Allowlist` node has an `INCLUDES` edge to the follower. |
+
+The `Account.protected` property describes a private profile. Fixture labels do not determine protection. Repeated observations of the same event collapse into one receipt. Distinct event times or posts retain their own receipts.
+
+In the default demo, `synthetic-0461` has four profile flags and belongs to a 40-member group. Four interactions with the owner's posts put this follower in the Protected tier. An explanation lists every qualifying peer's shared features and reports missing or invalid observations. A missing path means the graph contains no qualifying observation for that rule.
 
 ### Look-alike groups
 
@@ -88,13 +105,13 @@ A ring id hashes the sorted member ids with the algorithm version. Strength is t
 
 The denominator is all distinct current accounts with a `FOLLOWS` edge to `Me`. Historical accounts remain in the graph but do not enter that denominator. Tiers are mutually exclusive. Signal counts overlap and their percentages must not be added.
 
-The default demo reports 300 Dormant accounts (15%), 200 Low-signal accounts (10%) and 1,500 Healthy / below threshold accounts (75%). Unknown activity covers 20 followers (1%) and overlaps the tiers. Each nonempty group shows up to three examples, ordered by username and account id. Empty groups have no examples.
+The default demo reports 100 Protected (5%), 74 Ring (3.7%), 160 Low-signal (8%), 300 Dormant (15%) and 1,366 Healthy / below threshold (68.3%). Unknown activity covers 20 followers (1%) and overlaps the tiers. Each nonempty group shows up to three examples, ordered by username and account id. Empty groups have no examples.
 
-The default graph yields 1,185 qualifying pairs. The largest ring has 40 followers. The others have 25 and 15. Together they cover 80 distinct followers (4%). A follower in multiple rings counts once toward coverage. Ring membership overlaps the base tiers and leaves their scores unchanged.
+The default graph yields 1,185 qualifying pairs. The largest ring has 40 followers. The others have 25 and 15. Together they cover 80 distinct followers (4%), including six protected members. A follower in multiple rings counts once toward coverage.
 
 `report` opens the file read-only and requires a complete saved analysis. It checks current inputs and follower membership, the scoring version and configuration, metadata, account results and every managed flag. A changed input or partial result prompts you to run `score`. Re-scoring clears obsolete managed flags and account fields in one transaction while preserving raw observations and future graph results. A repeat score with unchanged inputs uses a read-only preflight and leaves the file unchanged. A failed transaction rolls back graph changes; Relate can still update file bookkeeping after a writable connection closes.
 
-An older, scored demo can show groups as uncomputed. Run `realcount cluster` to populate them. On subsequent reads the report checks the current feature neighborhoods against `ClusterMeta` and verifies every stored group and managed edge. Run `cluster` again if group evidence changes. If another record references an obsolete ring, the command refuses to discard that reference.
+Refresh an older store in the order shown below. A store without group analysis shows groups as uncomputed. The score and both read commands check the source paths and managed outputs against `ProtectionMeta` and, when present, `ClusterMeta`. After changing group inputs run `cluster`, then `score`. After changing protection inputs run `protect`, then `score`. A failed refresh rolls back. If another record references an obsolete rule or ring, the refresh preserves that reference and reports the conflict.
 
 ### Tools and AI use
 
@@ -128,15 +145,18 @@ python3 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-`demo` scores and clusters a new or existing fixture graph. The JSON output gives elapsed seconds and metadata for each analysis. A fresh clone contains the analyzed default store. `inspect` prints follower and fixture counts. The application disables Relate telemetry before opening a database. macOS and Linux execution has not been verified.
+`demo` computes groups, records protection and scores current followers. The JSON output gives elapsed seconds and metadata for each analysis. A fresh clone contains the analyzed default store. `inspect` prints follower and fixture counts. The application disables Relate telemetry before opening a database. macOS and Linux execution has not been verified.
 
 To refresh scores or read machine-readable results:
 
 ```sh
-realcount score
 realcount cluster
+realcount protect
+realcount score
 realcount report
 realcount report --json
+realcount explain synthetic-0461
+realcount explain "@synthetic00000461" --json
 ```
 
 JSON includes the reference time, scoring version, threshold, denominator, percentages and example observations. `report` never writes scores. It exits with an error when scoring is missing or stale.
@@ -145,9 +165,11 @@ To generate a new copy or deliberately rebuild the identified demo:
 
 ```sh
 realcount demo --database data/example.rl
-realcount score --database data/example.rl
 realcount cluster --database data/example.rl
+realcount protect --database data/example.rl
+realcount score --database data/example.rl
 realcount report --database data/example.rl --json
+realcount explain synthetic-0301 --database data/example.rl --json
 realcount demo --rebuild
 python scripts/make_demo.py --database data/another-example.rl
 ```
@@ -170,6 +192,12 @@ To read the stored evidence for every qualifying pair, including pairs outside a
 
 ```sh
 relate -d data/realcount-demo.rl --read-only --mode jsonl --max-rows 0 "MATCH (a:Account)-[p:LOOKS_LIKE {managed_by:'realcount.clustering'}]->(b:Account) RETURN a.id AS follower, b.id AS peer, p.family_count AS families, p.shared AS paths ORDER BY follower, peer"
+```
+
+To inspect the stored protection receipts for one follower, run:
+
+```sh
+relate -d data/realcount-demo.rl --read-only --mode jsonl "MATCH (:Account {id:'synthetic-0461'})-[p:PROTECTED_BY]->(r:Rule) RETURN r.code AS reason, p.evidence AS paths"
 ```
 
 ### Contributing
