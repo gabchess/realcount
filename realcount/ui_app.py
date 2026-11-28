@@ -280,7 +280,7 @@ def _review(path, page):
     if page["accounts"]:
         st.caption(f"Showing {offset + 1} to {offset + len(page['accounts'])} of {page['total']}.")
     else:
-        st.info("No flagged or protected accounts on this audit.")
+        st.info("No accounts meet the review criteria.")
     picks = []
     for index, row in enumerate(page["accounts"]):
         st.text(f"{row['id']} | {display(row['username'])} | {TIERS[row['tier']]}")
@@ -298,11 +298,17 @@ def _review(path, page):
     st.subheader("Selected account IDs")
     st.text(json.dumps(picks, ensure_ascii=False))
     if page["stale_pending"]:
-        st.warning("Evidence changed. Saving a fresh selection retires the older pending approvals.")
+        renewal = "approval needs" if page["stale_pending"] == 1 else "approvals need"
+        st.warning(f"{page['stale_pending']} {renewal} renewal because the evidence changed. "
+                   "Review the current evidence and save a fresh selection before simulation. "
+                   "Saving supersedes the older stale approvals.")
     save = st.button("Approve selected IDs for simulation", key="save:" + key, disabled=not picks)
     st.subheader("Simulation queue")
-    st.text(f"{page['pending']} accounts approved. Real removals: 0.")
-    execute = st.button("Simulate approved queue", key="execute:" + key, disabled=not page["pending"])
+    current_approvals = page["pending"] - page["stale_pending"]
+    account_label = "account" if current_approvals == 1 else "accounts"
+    st.text(f"{current_approvals} {account_label} approved. Real removals: 0.")
+    execute = st.button("Simulate approved queue", key="execute:" + key,
+                        disabled=not page["pending"] or bool(page["stale_pending"]))
     if save or execute:
         try:
             if save:
