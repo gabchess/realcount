@@ -75,6 +75,33 @@ def test_invalid_events_are_explained_and_never_protect(audit, field, invalid):
     assert not output(audit, "explain", "b", "--json")["protection"]
 
 
+@pytest.mark.parametrize(("at", "created_field", "created", "qualifies"), [
+    ("2026-11-28T12:00:00.000000001Z", None, None, False),
+    ("2026-11-28T11:00:00Z", "account_created_at", "2026-11-28T11:00:00.000000001Z", False),
+    ("2026-11-28T11:00:00Z", "post_created_at", "2026-11-28T11:00:00,000000001Z", False),
+    ("2026-11-28T12:00:00-00:00:00.000000001", None, None, False),
+    ("2026-11-28T120000000000001Z", None, None, False),
+    ("2026-11-28T120000-000000000000001", None, None, False),
+    ("2026-11-28T12:00:00+00:00.2", None, None, False),
+    ("2026-11-28T12:00:01+00:60", None, None, False),
+    ("2026-11-28T12:00:00-00:00:00.000001", None, None, False),
+    ("2026-11-28T12:00:00.000001+00:00:00.000001", None, None, True),
+    ("2026-11-28T08:59:59.999999-03:00", "post_created_at", "2026-11-28T11:59:59.999999Z", True),
+])
+def test_engagement_respects_timestamp_precision(audit, at, created_field, created, qualifies):
+    change(audit, "MATCH ()-[e:ENGAGED]->() SET e.at=$at", at=at)
+    if created_field:
+        label = "Account {id:'a'}" if created_field == "account_created_at" else "Post"
+        change(audit, f"MATCH (n:{label}) SET n.created_at=$created", created=created)
+    output(audit, "protect")
+    output(audit, "score")
+    explanation = output(audit, "explain", "a", "--json")
+    assert ("engaged" in {r["code"] for r in explanation["protection"]}) is qualifies
+    if not qualifies:
+        issue = next(m for m in explanation["missing_evidence"] if m["field"] == "ENGAGED")
+        assert issue["observed"][created_field or "at"] == (created or at)
+
+
 def test_changed_or_deleted_proof_refuses_reads_until_repaired(audit):
     output(audit, "protect")
     output(audit, "score")
@@ -155,6 +182,60 @@ def test_protect_rejects_foreign_reference_to_obsolete_record(audit):
     with graph._connect(audit) as db:
         assert db.execute("MATCH (:Decision)-[:TARGETS]->(:Rule {code:'obsolete'}) "
                           "RETURN count(*) AS n").single()["n"] == 1
+
+
+def test_protect_preserves_annotations_and_identity_after_evidence_changes(audit):
+    output(audit, "protect")
+    output(audit, "score")
+    change(audit, "MATCH (:Account)-[p:PROTECTED_BY]->(r:Rule {code:'engaged'}),(m:ProtectionMeta) "
+           "SET p.note='keep-edge', r.note='keep-rule', m.note='keep-meta', r:Reviewed")
+    lookup = ("MATCH (:Account)-[p:PROTECTED_BY]->(r:Rule {code:'engaged'}),(m:ProtectionMeta) "
+              "RETURN elementId(p) AS edge, elementId(r) AS rule, elementId(m) AS meta, "
+              "p.note AS edge_note,r.note AS rule_note,m.note AS meta_note,labels(r) AS labels")
+    with graph._connect(audit) as db:
+        original = dict(db.execute(lookup).single())
+    assert [original[k] for k in ("edge_note", "rule_note", "meta_note")] == ["keep-edge", "keep-rule", "keep-meta"]
+    before = audit.read_bytes()
+    action = output(audit, "protect")["action"]
+    with graph._connect(audit) as db:
+        assert dict(db.execute(lookup).single()) == original
+    assert action == "unchanged"
+    assert output(audit, "score")["action"] == "unchanged"
+    assert audit.read_bytes() == before
+    change(audit, "MATCH ()-[e:ENGAGED]->() SET e.kind='repost'")
+    assert output(audit, "protect")["action"] == "protected"
+    with graph._connect(audit) as db:
+        assert dict(db.execute(lookup).single()) == original
+    output(audit, "score")
+    reasons = output(audit, "explain", "a", "--json")["protection"]
+    assert next(r for r in reasons if r["code"] == "engaged")["evidence"][0]["kind"] == "repost"
+    before = audit.read_bytes()
+    assert output(audit, "protect")["action"] == "unchanged"
+    assert audit.read_bytes() == before
+
+
+@pytest.mark.parametrize(("damage", "subject"), [
+    ("MATCH ()-[p:PROTECTED_BY]->(:Rule {code:'engaged'}) SET p.note='retain' "
+     "WITH p MATCH ()-[e:ENGAGED]->() DELETE e", "PROTECTED_BY"),
+    ("MATCH (r:Rule {code:'engaged'}) SET r.code='retired', r.note='retain'", "Rule"),
+    ("MATCH (r:Rule {code:'engaged'}) SET r.code='retired', r:Reviewed", "Rule"),
+    ("MATCH (m:ProtectionMeta) SET m.note='first' CREATE (other:ProtectionMeta) "
+     "SET other=properties(m),other.note='second'", "ProtectionMeta"),
+    ("MATCH (a)-[p:PROTECTED_BY]->(r:Rule {code:'engaged'}) SET p.note='first' "
+     "CREATE (a)-[q:PROTECTED_BY]->(r) SET q=properties(p),q.note='second'", "PROTECTED_BY"),
+])
+def test_protect_refuses_to_retire_independent_data_atomically(audit, damage, subject):
+    output(audit, "protect")
+    change(audit, damage)
+    change(audit, "MATCH (a:Account {id:'b'}) SET a.verified=true")
+    snapshot = ("MATCH (n) RETURN elementId(n) AS id, labels(n) AS labels, properties(n) AS props ORDER BY id",
+                "MATCH ()-[r]->() RETURN elementId(r) AS id, properties(r) AS props ORDER BY id")
+    with graph._connect(audit) as db:
+        before = [[dict(row) for row in db.execute(q)] for q in snapshot]
+    result = run(audit, "protect")
+    assert result.exit_code == 1 and subject in result.output
+    with graph._connect(audit) as db:
+        assert [[dict(row) for row in db.execute(q)] for q in snapshot] == before
 
 
 def test_protect_rollback_after_writes(audit, monkeypatch):

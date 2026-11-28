@@ -273,9 +273,11 @@ def _analysis_inputs(db: Any, metadata: dict[str, Any], clusters: rings.Analysis
                           "WITH DISTINCT a MATCH (a)-[p:PROTECTED_BY]->(rule) "
                           "RETURN DISTINCT a.id AS id, properties(rule) AS rule, labels(rule) AS labels, "
                           "elementId(rule) AS target, properties(p) AS edge"):
-        proof = {key: row[key] for key in ("rule", "edge", "labels")}
-        if row["edge"].get("managed_by") != protection.OWNER:
-            proof["target"] = row["target"]
+        if row["edge"].get("managed_by") == protection.OWNER:
+            proof = {"rule": _owned(row["rule"], RULE_FIELDS), "edge": _owned(row["edge"], PROTECTION_EDGE_FIELDS),
+                     "labels": ["Rule"]}
+        else:
+            proof = {key: row[key] for key in ("rule", "edge", "labels", "target")}
         protections.setdefault(row["id"], []).append(canonical(proof))
     memberships: dict[str, list[str]] = {}
     for ring in clusters.rings if clusters else ():
@@ -346,16 +348,16 @@ def _check_analysis(db: Any, accounts: tuple[ScoredAccount, ...], expected: dict
             raise AnalysisError(stale)
 
 
-def _obsolete_score_nodes(db: Any, label: str, definitions: list[dict]) -> list[str]:
+def _obsolete_nodes(db: Any, label: str, definitions: list[dict], fields: set[str],
+                    owner: str, edge_type: str, operation: str) -> list[str]:
     """Keep one physical node per definition, preferring nodes that carry other data."""
-    fields = definitions[0].keys()
     wanted = {row.get("code") for row in definitions}
     records = []
     for row in db.execute(
         f"MATCH (n:{label} {{managed_by:$owner}}) RETURN properties(n) AS props, labels(n) AS labels, "
         "elementId(n) AS node, EXISTS { MATCH (n)-[r]-() "
-        "WHERE coalesce(r.managed_by,'') <> $owner OR type(r) <> 'FLAGGED' } AS referenced",
-        {"owner": MANAGED_BY},
+        "WHERE coalesce(r.managed_by,'') <> $owner OR type(r) <> $edge_type } AS referenced",
+        {"owner": owner, "edge_type": edge_type},
     ):
         properties = row["props"]
         extra = sorted(properties.keys() - fields)
@@ -367,17 +369,17 @@ def _obsolete_score_nodes(db: Any, label: str, definitions: list[dict]) -> list[
             conflicts.append("additional properties " + ", ".join(extra))
         if labels:
             conflicts.append("additional labels " + ", ".join(labels))
-        code = properties.get("code") if label == "Signal" else None
+        code = properties.get("code") if "code" in fields else None
         records.append((row["node"], code, conflicts))
 
     obsolete = []
     for node, code, conflicts in sorted(records, key=lambda record: (not record[2], record[0])):
-        if (isinstance(code, str) or label == "AnalysisMeta") and code in wanted:
+        if (isinstance(code, str) or "code" not in fields) and code in wanted:
             wanted.remove(code)
         elif conflicts:
             detail = ", ".join(conflicts)
             raise DemoStoreError(f"Cannot retire {label} {code!r} ({node}): {detail}. "
-                                 "Move its independent data or links to a record you want to keep before scoring.")
+                                 f"Move its independent data or links to a record you want to keep before {operation}.")
         else:
             obsolete.append(node)
     return obsolete
@@ -387,8 +389,8 @@ def _persist_analysis(db: Any, accounts: tuple[ScoredAccount, ...], metadata: di
     """Replace only this scorer's derived fields and edges, within the caller's transaction."""
     params = {"owner": MANAGED_BY}
     definitions = _signal_rows()
-    obsolete = _obsolete_score_nodes(db, "Signal", definitions)
-    obsolete.extend(_obsolete_score_nodes(db, "AnalysisMeta", [metadata]))
+    obsolete = _obsolete_nodes(db, "Signal", definitions, set(definitions[0]), MANAGED_BY, "FLAGGED", "scoring")
+    obsolete.extend(_obsolete_nodes(db, "AnalysisMeta", [metadata], set(metadata), MANAGED_BY, "FLAGGED", "scoring"))
     for row in db.execute("MATCH ()-[f:FLAGGED {managed_by:$owner}]->() RETURN keys(f) AS fields, "
                           "elementId(f) AS edge", params):
         extra = set(row["fields"]) - {"weight", "evidence", "managed_by", "synthetic", "provenance"}
@@ -657,6 +659,14 @@ def read_report_inputs(path: Path = DEFAULT_DATABASE
 
 PROTECT_TAG = {"managed_by": protection.OWNER, "analysis_version": protection.VERSION,
                "synthetic": True, "provenance": SOURCE}
+RULE_FIELDS = set(PROTECT_TAG) | {"code", "label"}
+PROTECTION_EDGE_FIELDS = set(PROTECT_TAG) | {"evidence"}
+PROTECTION_META_FIELDS = set(PROTECT_TAG) | {"version", "as_of", "input_digest", "result_digest",
+                                             "account_count", "reason_count"}
+
+
+def _owned(properties: dict, fields: set[str]) -> dict:
+    return {key: properties[key] for key in fields if key in properties}
 
 
 def _protection_inputs(db: Any, demo_meta: dict) -> protection.Protection:
@@ -705,9 +715,10 @@ def _protection_edges(db: Any):
 def _stored_protection(db: Any) -> dict:
     params = {"owner": protection.OWNER}
     return {
-        "rules": [dict(r["rule"]) for r in db.execute(
+        "rules": [_owned(r["rule"], RULE_FIELDS) for r in db.execute(
             "MATCH (r:Rule {managed_by:$owner}) RETURN properties(r) AS rule", params)],
-        "edges": [{key: r[key] for key in ("id", "code", "properties")} for r in _protection_edges(db)],
+        "edges": [{"id": r["id"], "code": r["code"], "properties": _owned(r["properties"], PROTECTION_EDGE_FIELDS)}
+                  for r in _protection_edges(db)],
     }
 
 
@@ -721,7 +732,7 @@ def _expected_protection(db: Any, demo_meta: dict) -> tuple[protection.Protectio
 
 
 def _protection_current(db: Any, demo_meta: dict, expected: dict) -> bool:
-    records = [dict(r["meta"]) for r in db.execute(
+    records = [_owned(r["meta"], PROTECTION_META_FIELDS) for r in db.execute(
         "MATCH (m:ProtectionMeta {managed_by:$owner}) RETURN properties(m) AS meta", {"owner": protection.OWNER})]
     return (demo_meta.get("protection_owner") == protection.OWNER and canonical(records) == canonical([expected])
             and _rows_digest(_stored_protection(db)) == expected["result_digest"])
@@ -736,39 +747,39 @@ def _read_protection(db: Any, path: Path, demo_meta: dict) -> protection.Protect
 
 def _persist_protection(db: Any, output: dict, meta: dict) -> None:
     params = {"owner": protection.OWNER}
-    keep = set(protection.RULES)
-    obsolete = []
-    for row in db.execute("MATCH (r:Rule {managed_by:$owner}) RETURN r.code AS code, "
-                          "elementId(r) AS node ORDER BY node", params):
-        if isinstance(row["code"], str) and row["code"] in keep:
-            keep.remove(row["code"])
-        else:
-            obsolete.append(row["node"])
-    records = [r["node"] for r in db.execute("MATCH (m:ProtectionMeta {managed_by:$owner}) "
-                                             "RETURN elementId(m) AS node ORDER BY node", params)]
-    obsolete.extend(records[1:])
-    params["obsolete"] = obsolete
-    if db.execute("MATCH (n)-[r]-() WHERE elementId(n) IN $obsolete AND "
-                  "(coalesce(r.managed_by,'') <> $owner OR type(r) <> 'PROTECTED_BY') "
-                  "RETURN count(*) AS n", params).single()["n"]:
-        raise DemoStoreError("An obsolete protection record has an external reference. Its links were preserved.")
-    missing = {canonical(edge): edge for edge in output["edges"]}
+    obsolete = _obsolete_nodes(db, "Rule", output["rules"], RULE_FIELDS, protection.OWNER,
+                               "PROTECTED_BY", "running protect")
+    obsolete.extend(_obsolete_nodes(db, "ProtectionMeta", [meta], PROTECTION_META_FIELDS,
+                                    protection.OWNER, "PROTECTED_BY", "running protect"))
+    missing = {(edge["id"], edge["code"]): edge for edge in output["edges"]}
     discarded = []
-    for row in _protection_edges(db):
-        key = canonical({field: row[field] for field in ("id", "code", "properties")})
-        if row["target"] not in obsolete and key in missing:
-            del missing[key]
+    updates = []
+    # Keep an annotated edge when an unannotated duplicate connects the same records.
+    for row in sorted(_protection_edges(db), key=lambda r: not (r["properties"].keys() - PROTECTION_EDGE_FIELDS)):
+        code = row["code"]
+        desired = None
+        if row["target"] not in obsolete and isinstance(code, str):
+            desired = missing.pop((row["id"], code), None)
+        if desired is not None:
+            if canonical(_owned(row["properties"], PROTECTION_EDGE_FIELDS)) != canonical(desired["properties"]):
+                updates.append({"edge": row["edge"], "properties": desired["properties"]})
         else:
+            extra = row["properties"].keys() - PROTECTION_EDGE_FIELDS
+            if extra:
+                raise DemoStoreError(f"Cannot retire PROTECTED_BY {row['edge']}: additional properties "
+                                     f"{', '.join(sorted(extra))}. Move these properties before running protect.")
             discarded.append(row["edge"])
     db.execute("MATCH ()-[p:PROTECTED_BY {managed_by:$owner}]->() WHERE elementId(p) IN $discarded DELETE p",
                {**params, "discarded": discarded})
-    db.execute("MATCH (n) WHERE elementId(n) IN $obsolete DELETE n", params)
-    db.execute("UNWIND $rows AS row MERGE (r:Rule {managed_by:$owner,code:row.code}) SET r=row",
+    db.execute("MATCH (n) WHERE elementId(n) IN $obsolete DELETE n", {"obsolete": obsolete})
+    db.execute("UNWIND $rows AS row MATCH ()-[p:PROTECTED_BY]->() WHERE elementId(p)=row.edge "
+               "SET p += row.properties", {"rows": updates})
+    db.execute("UNWIND $rows AS row MERGE (r:Rule {managed_by:$owner,code:row.code}) SET r += row",
                {**params, "rows": output["rules"]})
     db.execute("UNWIND $rows AS row MATCH (a:Account {id:row.id}), (r:Rule {managed_by:$owner,code:row.code}) "
                "WHERE EXISTS { MATCH (a)-[:FOLLOWS]->(:Me) } CREATE (a)-[p:PROTECTED_BY]->(r) "
                "SET p=row.properties", {**params, "rows": list(missing.values())})
-    db.execute("MERGE (m:ProtectionMeta {managed_by:$owner}) SET m=$meta", {**params, "meta": meta})
+    db.execute("MERGE (m:ProtectionMeta {managed_by:$owner}) SET m += $meta", {**params, "meta": meta})
     db.execute("MATCH (d:DemoMeta) SET d.protection_owner=$owner", params)
 
 

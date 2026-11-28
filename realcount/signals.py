@@ -80,13 +80,28 @@ class ScoredAccount:
     activity: Literal["known", "unknown"]
 
 
+_HOUR = r"(?:[01][0-9]|2[0-3])"
+_MINUTE_OR_SECOND = r"[0-5][0-9]"
+_CLOCK = rf"{_HOUR}(?::?{_MINUTE_OR_SECOND}(?::?{_MINUTE_OR_SECOND}(?:[.,][0-9]{{1,6}})?)?)?"
+_ISO_TIME = re.compile(rf"{_CLOCK}(?:Z|(?P<sign>[+-])(?P<offset>{_CLOCK}))")
+
+
 def timestamp(value: object) -> datetime | None:
-    """Accept timezone-aware ISO datetime strings only; never infer a timezone."""
-    if not isinstance(value, str) or "T" not in value:
+    """Parse timezone-aware ISO observations without discarding fractional digits."""
+    if not isinstance(value, str):
+        return None
+    clock = _ISO_TIME.fullmatch(value.partition("T")[2])
+    if clock is None:
         return None
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
+        # Apply fractional offset seconds explicitly across supported Python versions.
+        offset = timedelta()
+        if fraction := (clock["offset"] or "").replace(",", ".").partition(".")[2]:
+            micros = int(fraction.ljust(6, "0"))
+            offset = timedelta(microseconds=micros if clock["sign"] == "+" else -micros)
+            value = value[:-(len(fraction) + 1)]
+        parsed = datetime.fromisoformat(value)
+        return parsed.astimezone(timezone.utc) - offset
     except (ValueError, OverflowError):
         return None
 
