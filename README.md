@@ -16,6 +16,8 @@ RealCount runs parameterized Cypher queries and batches writes in transactions. 
 
 ## Setup and run
 
+[Open the browser demo](https://real-count-7b858c60.base44.app) or [run its source locally](docs/judge-app.md). The browser rebuilds a fictional export with Relate WASM. The native `.rl` file remains the source.
+
 Install Git and Python 3.11 or newer with pip and venv. You need internet access for the clone and package install. The synthetic demo then runs locally.
 
 ```sh
