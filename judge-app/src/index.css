@@ -170,7 +170,7 @@
   .protection-panel h2,.protection-label,.protected-text { color: hsl(var(--protected)) !important; }
   .protection-label { font-weight: 600; }
   .receipt-list { display: grid; gap: .75rem; margin-block: 1rem; }
-  .receipt { border-top: 1px solid hsl(var(--protected) / .25); padding-top: .75rem; }
+  .receipt { border-top: 1px solid hsl(var(--border)); padding-top: .75rem; }
   .receipt > div { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; flex-wrap: wrap; }
   .receipt strong { text-transform: capitalize; }
   .receipt time { font-size: .875rem; }
