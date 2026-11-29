@@ -268,6 +268,10 @@ Each user `Decision` stores its timestamp, owner, target ID and evidence digest.
 
 For a short list, use **Remove this follower** on the X website. The account can follow you again. Blocking removes both follow directions and unblocking does not restore them. Blocked accounts can still see public posts. Muting changes what you see and leaves the follows intact. [Remove a follower](https://help.x.com/en/using-x/following-faqs), [block endpoint](https://docs.x.com/x-api/users/block-user), [blocking and unblocking](https://help.x.com/en/using-x/blocking-and-unblocking-accounts), [muting accounts](https://help.x.com/en/using-x/x-mute).
 
+### Ask an agent
+
+Connect Codex to the read-only Relate MCP server to ask why a follower scored four points and still qualified for protection. [Setup](docs/agent-access.md) · [Six questions](prompts/agent.md) · [Answers from the demo](docs/agent-example.md)
+
 ### Optional CLI inspection
 
 Install the [official Relate CLI](https://relatedb.ai/docs/get-started/install/), then run:
