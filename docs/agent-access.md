@@ -4,7 +4,7 @@ Relate 1.4.0 serves the bundled synthetic graph over local stdio. The agent can 
 
 ## Validate the file
 
-Install RealCount and the official Relate CLI as described in the [setup instructions](../README.md#setup-and-run). From the repository root in PowerShell, select the committed demo and run the read-only report.
+Install [RealCount](../README.md#setup-and-run) and the [official Relate CLI](../README.md#optional-cli-inspection). From the repository root in PowerShell, select the committed demo and run the read-only report.
 
 ```powershell
 $database = (Resolve-Path -LiteralPath 'data/realcount-demo.rl').Path
@@ -13,7 +13,42 @@ $database = (Resolve-Path -LiteralPath 'data/realcount-demo.rl').Path
 
 Continue after the command exits successfully. The bundled report shows a denominator of 2,000. Group and bio questions require computed `rings` and `bios` sections. If either reads `"not computed"`, that analysis is unavailable.
 
-MCP reads the snapshot opened at server startup. Raw Cypher does not run RealCount's Python freshness checks. For a changed synthetic copy, stop the reader, set `$database` to that copy's absolute path and validate it again. Use `realcount explain <account-id> --database <copy.rl> --json` to check an individual account's evidence. For simulation history on an edited copy, `realcount plan --database <copy.rl> --max 1` also checks the local decision and action records. If validation fails, close database clients and follow the recovery command in the error for that file. Before restarting MCP, check that its registered database path points to the file you just validated. Repeat the setup below if the path changed. Keep the file unchanged between validation and use. [Refresh commands](../README.md#setup-and-run)
+### Reopen an edited synthetic copy
+
+MCP reads the snapshot opened at server startup. Raw Cypher skips RealCount's Python freshness checks. Keep the copy unchanged between validation and use.
+
+1. Stop the MCP reader before checking the edited copy.
+2. Select the copy. At the prompt, enter its full path without surrounding quotes.
+
+   ```powershell
+   $database = (Resolve-Path -LiteralPath (Read-Host 'Full path to the edited copy')).Path
+   ```
+
+3. Validate the saved analysis.
+
+   ```powershell
+   .\.venv\Scripts\realcount.exe report --database "$database" --json
+   ```
+
+4. For an individual account, check its evidence. Replace `synthetic-0461` with the ID you want to inspect.
+
+   ```powershell
+   .\.venv\Scripts\realcount.exe explain synthetic-0461 --database "$database" --json
+   ```
+
+5. For simulation history, check the local decision and action records.
+
+   ```powershell
+   .\.venv\Scripts\realcount.exe plan --database "$database" --max 1
+   ```
+
+6. If a check fails, recover the copy before continuing.
+   1. Close all database clients.
+   2. Run the recovery command from the error against this copy. [Refresh commands](../README.md#setup-and-run)
+   3. Repeat the checks starting at step 3.
+7. Check the registered `--database` path with `codex mcp get realcount --json`.
+8. If the path differs from `$database`, update the [server registration](#register-the-stdio-server-in-codex) to use the validated copy.
+9. Open a new Codex session in the repository to read that snapshot.
 
 ## Register the stdio server in Codex
 
