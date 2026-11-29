@@ -13,7 +13,7 @@ realcount explain '@synthetic00000461' --json
 realcount search-bios 'giveaway' --limit 5 --json
 ```
 
-Each node and relationship in the bundled file carries `synthetic: true` and `provenance: realcount.synthetic.v1`. The `DemoMeta` node holds the seed, schema version and generator input digest. Read `AnalysisMeta` for the current scoring inputs and result digests. Each `FLAGGED.evidence` field holds the supporting observations as JSON.
+Each node and relationship in the bundled file carries `synthetic: true` and `provenance: realcount.synthetic.v1`. To check which fixture you have, look up the seed and schema version in `DemoMeta`. Its generator input digest identifies the inputs used to build the file. Read `AnalysisMeta` for the current scoring inputs and result digests. The `FLAGGED.evidence` field holds the supporting observations as JSON.
 
 ## Recover an edited copy
 
@@ -25,20 +25,42 @@ Close other database clients. Run the recovery commands named in the error again
 | Only avatar, cohort, follow-wave or handle-pattern links changed | `cluster`, `score` |
 | Only protection inputs changed | `protect`, `score` |
 
-For example, after a bio edit, enter the copy's full path at the PowerShell prompt without surrounding quotes. Stop at the first error.
+After a bio edit, paste the whole block for your shell. When prompted, enter the full path to your edited copy without surrounding quotes. Spaces and characters such as `'`, `$`, `` ` `` and `[ ]` are part of the filename. Each block checks that the file exists and stops if a command fails.
+
+**Windows PowerShell**
 
 ```powershell
-$database = (Resolve-Path -LiteralPath (Read-Host 'Full path to the edited copy')).Path
-.\.venv\Scripts\realcount.exe bios --database "$database"
-.\.venv\Scripts\realcount.exe cluster --database "$database"
-.\.venv\Scripts\realcount.exe protect --database "$database"
-.\.venv\Scripts\realcount.exe score --database "$database"
-.\.venv\Scripts\realcount.exe report --database "$database" --json
+& {
+    $ErrorActionPreference = 'Stop'
+    $database = Read-Host 'Full path to the edited copy'
+    if (!(Test-Path -LiteralPath $database -PathType Leaf)) { throw 'Copy not found.' }
+    foreach ($step in 'bios', 'cluster', 'protect', 'score') {
+        .\.venv\Scripts\realcount.exe $step --database "$database"
+        if ($LASTEXITCODE -ne 0) { throw "$step failed (exit $LASTEXITCODE)." }
+    }
+    .\.venv\Scripts\realcount.exe report --database "$database" --json
+    if ($LASTEXITCODE -ne 0) { throw "report failed (exit $LASTEXITCODE)." }
+}
 ```
 
-On macOS or Linux, quote the literal file path in single quotes when setting `database`. Use `--database "$database"` on each command. Enter paths containing shell characters as data. Avoid pasting a filename into executable shell text.
+**macOS or Linux**
 
-Each refresh command commits its own transaction. If it fails, that command rolls back and earlier commits remain. Bio and protection refreshes keep independent annotations on retained records. If retirement would discard an extra property, label or external reference, read the record named in the error. Back up the copy, move the independent data off that obsolete record, then retry the failed command. Relate may update file bookkeeping after a writable connection closes.
+```sh
+(
+    printf 'Full path to the edited copy: '
+    IFS= read -r database || exit 1
+    if [ ! -f "$database" ]; then
+        printf '%s\n' 'Copy not found.' >&2
+        exit 1
+    fi
+    for step in bios cluster protect score; do
+        .venv/bin/realcount "$step" --database "$database" || exit $?
+    done
+    .venv/bin/realcount report --database "$database" --json
+)
+```
+
+Each refresh command commits its own transaction. If it fails, that command rolls back and earlier commits remain. Bio and protection refreshes keep independent annotations on retained records. An extra property or label can prevent RealCount from retiring a record. An outside reference can also keep it in use. The error identifies the affected record. Back up the copy before moving any independent data off that record. Resume at the failed command. Relate may update file bookkeeping after a writable connection closes.
 
 `report` and `explain` open the file read-only. They check the saved scoring inputs and results, follower membership and managed flags, along with protection and any computed group or bio analysis. A store without group analysis reports it as uncomputed. An unchanged repeat score uses a read-only preflight.
 
@@ -46,14 +68,14 @@ In the dashboard, validation failures hide the audit results. Restore a supporte
 
 ## Generate a separate demo
 
-Choose a new filename. The generator computes bio templates and look-alike groups, records protection, then scores the followers. It prints timing and analysis metadata as JSON.
+Choose a new filename. The generator computes bio templates and look-alike groups. It records protection before scoring each follower. The JSON output includes timing and analysis metadata.
 
 ```sh
 realcount demo --database data/example.rl
 realcount report --database data/example.rl --json
 ```
 
-The same seed reproduces logical observations. File bytes can differ across builds. A different seed requires a new destination or an explicit `--rebuild` against an identified synthetic demo. Rebuilding replaces that file, including local annotations and simulation history. Close all database clients first and keep a backup of anything you need. The generator stages the replacement beside its destination, refuses mixed or unknown provenance and excludes paths inside `data/live`. The application disables Relate telemetry before opening a database.
+The same seed reproduces logical observations. File bytes can differ across builds. A different seed requires a new destination or an explicit `--rebuild` against an identified synthetic demo. Rebuilding replaces that file, including local annotations and simulation history. Close all database clients first and keep a backup of anything you need. The generator stages the replacement beside its destination. It checks provenance and refuses to replace a store of mixed or unknown origin. Paths inside `data/live` are excluded. The application disables Relate telemetry before opening a database.
 
 ## Dashboard options
 
