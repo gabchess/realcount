@@ -1,0 +1,34 @@
+name: Synthetic audit
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Install RealCount
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -e '.[dev,ui]'
+          .venv/bin/python -m pip check
+      - name: Read the bundled audit
+        run: |
+          .venv/bin/realcount report
+          .venv/bin/realcount explain synthetic-0461
+      - name: Run the test suite
+        run: .venv/bin/python -m pytest

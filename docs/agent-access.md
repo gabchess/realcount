@@ -1,10 +1,10 @@
 # Connect an agent to the demo
 
-Relate 1.4.0 serves the bundled synthetic graph over local stdio. The agent can inspect the schema and query stored observations offline. [Six questions](../prompts/agent.md) · [Recorded answers](agent-example.md)
+Relate 1.4.0 serves the bundled synthetic graph over local stdio. Schema inspection and queries run on your machine. When you use Codex with a hosted model, the model receives the tool results over the network. [Six questions](../prompts/agent.md) · [Recorded answers](agent-example.md)
 
 ## Validate the file
 
-Install [RealCount](../README.md#setup-and-run) and the [official Relate CLI](../README.md#optional-cli-inspection). From the repository root in PowerShell, select the committed demo and run the read-only report.
+Install [RealCount](../README.md#setup-and-run) and the [official Relate CLI](synthetic-store.md#inspect-with-cypher). From the repository root in PowerShell, select the committed demo and run the read-only report.
 
 ```powershell
 $database = (Resolve-Path -LiteralPath 'data/realcount-demo.rl').Path
@@ -44,7 +44,7 @@ MCP reads the snapshot opened at server startup. Raw Cypher skips RealCount's Py
 
 6. If a check fails, recover the copy before continuing.
    1. Close all database clients.
-   2. Run the recovery command from the error against this copy. [Refresh commands](../README.md#setup-and-run)
+   2. Run the recovery command from the error against this copy. [Refresh commands](synthetic-store.md#recover-an-edited-copy)
    3. Repeat the checks starting at step 3.
 7. Check the registered `--database` path with `codex mcp get realcount --json`.
 8. If the path differs from `$database`, update the [server registration](#register-the-stdio-server-in-codex) to use the validated copy.
