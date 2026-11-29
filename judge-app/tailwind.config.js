@@ -9,7 +9,7 @@ export default {
       opacity: Object.fromEntries(Array.from({ length: 101 }, (_, i) => [i, `${i / 100}`])),
       borderRadius: {
         lg: 'var(--radius)',
-        md: 'calc(var(--radius) - 2px)',
+        md: '0.5rem',
         sm: 'calc(var(--radius) - 4px)'
       },
       colors: {

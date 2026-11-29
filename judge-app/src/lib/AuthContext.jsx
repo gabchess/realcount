@@ -53,7 +53,7 @@ export function AuthProvider({ children }) {
         base44.auth.logout(window.location.origin);
       },
       // Full-page sign-in: /login with the current page as the way back. A hard
-      // navigation on purpose — on an app served behind the platform login the
+      // navigation on purpose: on an app served behind the platform login the
       // platform answers /login itself; an app with its own auth pages serves its /login route.
       navigateToLogin: () => base44.auth.redirectToLogin(currentUrl()),
     }),

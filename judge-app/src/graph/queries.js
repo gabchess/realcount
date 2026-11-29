@@ -1,4 +1,5 @@
 import execute from './execute.js';
+import isReviewEligible from '../review/eligibility.js';
 
 export const currentAccount = (db, id) => execute(db, 'MATCH (a:Account {id:$id})-[:FOLLOWS]->(:Me) RETURN DISTINCT properties(a) AS account', { id })[0]?.account;
 export const protectedAccount = (db, id) => execute(db, 'MATCH (a:Account {id:$id})-[:PROTECTED_BY]->() RETURN count(*) AS n', { id })[0].n > 0;
@@ -15,7 +16,7 @@ export function readAccount(db, id) {
   if (!account) return null;
   const protection = execute(db, 'MATCH (:Account {id:$id})-[e:PROTECTED_BY]->(r) RETURN properties(r) AS rule, properties(e) AS receipt', { id });
   const engagements = execute(db, 'MATCH (:Account {id:$id})-[e:ENGAGED]->(p:Post)<-[:AUTHORED]-(m:Me) RETURN DISTINCT e.kind AS kind, e.at AS at, p.id AS post, m.id AS owner ORDER BY at DESC, post', { id });
-  return { ...account, reviewProtected: account.tier === 'protected' || protection.length > 0, protection, engagements,
+  return { ...account, reviewEligible: isReviewEligible(account, protection.length > 0), reviewProtected: account.tier === 'protected' || protection.length > 0, protection, engagements,
     flags: execute(db, 'MATCH (:Account {id:$id})-[e:FLAGGED]->(s:Signal) RETURN s.code AS code, s.label AS label, e.weight AS weight, e.evidence AS evidence ORDER BY weight DESC, code', { id }),
     groups: execute(db, 'MATCH (:Account {id:$id})-[:MEMBER_OF]->(r:Ring) RETURN r.id AS id, r.size AS size ORDER BY size DESC, id', { id }),
     peers: execute(db, 'MATCH (:Account {id:$id})-[:LOOKS_LIKE]-(p:Account) RETURN DISTINCT p.id AS id, p.username AS username ORDER BY id', { id }),

@@ -41,6 +41,21 @@ test('protected example has four points, four live receipts and shared pair path
   assert.equal(readPair(db, account.id, account.peers[0].id).length, 4);
 });
 
+test('account review eligibility matches the live practice producer', () => {
+  const state = createPractice(db);
+  for (const [id, expected] of [['synthetic-0001', true], ['synthetic-0635', false], ['synthetic-0461', false]]) {
+    const account = readAccount(db, id);
+    const plan = state.plan({ accountId: id });
+    assert.equal(account.reviewEligible, expected, id);
+    assert.equal(plan.rows.some((row) => row.id === id && row.eligible), expected, id);
+    if (expected) assert.deepEqual(state.approve({ token: plan.token, ids: [id] }), { approved: [id] });
+    else assert.throws(() => state.approve({ token: plan.token, ids: [id] }), /Select distinct eligible/);
+  }
+  execute(db, "MATCH (a:Account {id:'synthetic-0001'}) SET a.tier='healthy'");
+  try { assert.equal(readAccount(db, 'synthetic-0001').reviewEligible, false); }
+  finally { execute(db, "MATCH (a:Account {id:'synthetic-0001'}) SET a.tier='dormant'"); }
+});
+
 test('approval is explicit, page-bound, protected-safe and single-use', () => {
   const state = createPractice(db);
   const plan = state.plan();

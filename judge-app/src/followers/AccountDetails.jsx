@@ -12,7 +12,7 @@ export default function AccountDetails({ id, group }) {
   const account = query.data;
   return <QueryState query={query} empty="Account not found">{account && <div className="page-stack">
     {group ? <Link className="back-link" to="/groups/$groupId" params={{ groupId: group }}>Back to group</Link> : <Link className="back-link" to="/">Back to overview</Link>}
-    <div className="page-heading"><div><h1>{account.id}</h1><p>@{account.username}</p></div><Button asChild><Link to="/review" search={account.reviewProtected ? {} : { account: account.id }}>{account.reviewProtected ? 'Try a review' : 'Review this account'}</Link></Button></div>
+    <div className="page-heading"><div><h1>{account.id}</h1><p>@{account.username}</p></div><Button asChild><Link to="/review" search={account.reviewEligible ? { account: account.id } : {}}>{account.reviewEligible ? 'Review this account' : 'Try a review'}</Link></Button></div>
     <div className="two-column"><Protection account={account} /><Signals account={account} /></div>
     {!!account.groups.length && <section className="panel"><h2>Group membership</h2><div className="group-links">{account.groups.map((item) => <Link key={item.id} to="/groups/$groupId" params={{ groupId: item.id }}>{item.size} members</Link>)}</div></section>}
     <PairEvidence account={account} />
