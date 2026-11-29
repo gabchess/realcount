@@ -1,0 +1,10 @@
+[mcp_servers.realcount]
+command = 'C:/path/to/relate.exe'
+args = [
+  "serve", "--database", 'C:/path/to/realcount/data/realcount-demo.rl',
+  "--mcp", "stdio", "--read-only",
+  "--query-timeout-secs", "3", "--query-timeout-max-secs", "3",
+]
+
+[mcp_servers.realcount.env]
+DO_NOT_TRACK = "1"
