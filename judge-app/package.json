@@ -12,7 +12,7 @@
     "test": "node --test tests/*.test.js"
   },
   "dependencies": {
-    "@base44/sdk": "^0.8.63",
+    "@base44/sdk": "^0.8.64",
     "@base44/vite-plugin": "^1.0.55",
     "@hello-pangea/dnd": "^18.0.1",
     "@hookform/resolvers": "^5.9.1",
